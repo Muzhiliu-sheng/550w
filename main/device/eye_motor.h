@@ -12,39 +12,49 @@ enum EyeMotorState {
 
 class EyeMotorDevice {
 private:
-    static constexpr gpio_num_t INA_PIN = GPIO_NUM_8;   // 正转控制引脚
-    static constexpr gpio_num_t INB_PIN = GPIO_NUM_9;   // 反转控制引脚
-    
+    static constexpr gpio_num_t IN1_PIN = GPIO_NUM_10;  // 正转控制引脚
+    static constexpr gpio_num_t IN2_PIN = GPIO_NUM_11;   // 反转控制引脚
+
+    static constexpr gpio_num_t PWM_PIN = GPIO_NUM_9;    // PWM速度控制引脚
+
     static constexpr ledc_timer_t LEDC_TIMER = LEDC_TIMER_1;
     static constexpr ledc_mode_t LEDC_MODE = LEDC_LOW_SPEED_MODE;
-    static constexpr ledc_channel_t LEDC_CHANNEL_A = LEDC_CHANNEL_0;
-    static constexpr ledc_channel_t LEDC_CHANNEL_B = LEDC_CHANNEL_1;
+    static constexpr ledc_channel_t LEDC_CHANNEL = LEDC_CHANNEL_1;
     static constexpr ledc_timer_bit_t LEDC_DUTY_RES = LEDC_TIMER_8_BIT;
     static constexpr uint32_t LEDC_FREQUENCY = 1000;
-    
+
     static constexpr uint32_t MAX_DUTY = (1 << LEDC_DUTY_RES) - 1; // 255
-    
+    static constexpr uint32_t DEFAULT_DUTY = MAX_DUTY;              // 默认全速
+
     EyeMotorState state_;
-    
+    uint32_t current_duty_;
+
     void InitializeGpio();
 
 public:
     EyeMotorDevice();
     ~EyeMotorDevice();
-    
+
     // 禁用拷贝构造和赋值
     EyeMotorDevice(const EyeMotorDevice&) = delete;
     EyeMotorDevice& operator=(const EyeMotorDevice&) = delete;
-    
-    // 电机控制
-    bool StartForward();    // 默认开启正转
-    bool StartBackward();   // 反转
-    bool Stop();            // 停止
-    
+
+    // 电机控制 (默认全速)
+    bool StartForward();
+    bool StartBackward();
+    bool Stop();
+
+    // 电机控制 (指定速度 0-100%)
+    bool StartForward(uint8_t speed_percent);
+    bool StartBackward(uint8_t speed_percent);
+    bool SetSpeed(uint8_t speed_percent);
+
     // 状态查询
     EyeMotorState GetState() const { return state_; }
     bool IsRunning() const { return state_ != EYE_MOTOR_STATE_STOPPED; }
-    
+    uint32_t GetCurrentDuty() const { return current_duty_; }
+    uint8_t GetCurrentSpeedPercent() const { return static_cast<uint8_t>((current_duty_ * 100) / MAX_DUTY); }
+
     // 获取单例实例
     static EyeMotorDevice& GetInstance();
 };
