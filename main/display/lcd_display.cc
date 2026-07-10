@@ -92,10 +92,18 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
                            int width, int height, int offset_x, int offset_y, bool mirror_x, bool mirror_y, bool swap_xy)
     : LcdDisplay(panel_io, panel, width, height) {
 
-    // draw white
-    std::vector<uint16_t> buffer(width_, 0xFFFF);
-    for (int y = 0; y < height_; y++) {
-        esp_lcd_panel_draw_bitmap(panel_, 0, y, width_, y + 1, buffer.data());
+    // 当swap_xy为true时，更新显示类的逻辑尺寸
+    if (swap_xy) {
+        width_ = height;
+        height_ = width;
+    }
+
+    // draw white - 根据swap_xy使用正确的显示尺寸
+    int draw_width = swap_xy ? height_ : width_;
+    int draw_height = swap_xy ? width_ : height_;
+    std::vector<uint16_t> buffer(draw_width, 0xFFFF);
+    for (int y = 0; y < draw_height; y++) {
+        esp_lcd_panel_draw_bitmap(panel_, 0, y, draw_width, y + 1, buffer.data());
     }
 
     // Set the display to on
@@ -126,15 +134,18 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
     lvgl_port_init(&port_cfg);
 
     ESP_LOGI(TAG, "Adding LCD display");
+    // 当swap_xy为true时，LVGL的逻辑分辨率需要交换
+    uint32_t lvgl_hres = swap_xy ? static_cast<uint32_t>(height_) : static_cast<uint32_t>(width_);
+    uint32_t lvgl_vres = swap_xy ? static_cast<uint32_t>(width_) : static_cast<uint32_t>(height_);
     const lvgl_port_display_cfg_t display_cfg = {
         .io_handle = panel_io_,
         .panel_handle = panel_,
         .control_handle = nullptr,
-        .buffer_size = static_cast<uint32_t>(width_ * 20),
+        .buffer_size = static_cast<uint32_t>(lvgl_hres * 20),
         .double_buffer = false,
         .trans_size = 0,
-        .hres = static_cast<uint32_t>(width_),
-        .vres = static_cast<uint32_t>(height_),
+        .hres = lvgl_hres,
+        .vres = lvgl_vres,
         .monochrome = false,
         .rotation = {
             .swap_xy = swap_xy,
