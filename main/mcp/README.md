@@ -15,6 +15,8 @@ mcp/
     ├── test_tool.cc         # 测试工具
     ├── network_tool.cc      # 网络工具
     └── lamp_eye.cc          # 眼部灯光控制工具
+    ├── lamp_bar.cc           # 流水灯控制工具
+    ├── lamp_panel.cc         # 面板灯/底灯控制工具
 ```
 
 ## 设计特点
@@ -74,6 +76,8 @@ DECLARE_MCP_TOOL(YourTool);
 - **测试工具** (`self.test.echo`) - 回显测试消息
 - **网络工具** (`self.network.get_status`) - 获取网络状态
 - **眼部灯光工具** (`self.lamp_eye.control`) - 控制MOSS眼部灯光
+- **流水灯工具** (`self.lamp_bar.control`) - 控制MOSS流水灯（Q0-Q4）
+- **面板灯/底灯工具** (`self.lamp_panel.control`) - 控制MOSS前面板灯（Q5/Q6）和底灯（Q7）
 
 ## 优势对比
 
