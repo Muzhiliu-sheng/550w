@@ -10,12 +10,13 @@
 #include "assets/lang_config.h"
 #include "backlight.h"
 #include "splash_player.h"
+#include "moss_splash.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_io_spi.h>
-#include <esp_lcd_panel_st7789.h>
+#include <esp_lcd_st7735.h>
 #include <driver/spi_common.h>
 #include <driver/i2c_master.h>
 #include <wifi_station.h>
@@ -24,47 +25,22 @@
 
 
 // ---------------------------------------------------------------------------
-// ST7789 vendor init 序列
+// ST7735 vendor init 序列
 //
-// ESP-IDF 自带的 esp_lcd_panel_st7789.c 只发 SLPOUT + MADCTL + COLMOD + RAMCTRL,
-// 不包含 power control / gamma 校正. 0.96 寸 ST7789 module (GFX ST7789v2 driver
-// 兼容) 在这些序列缺失时会出现:
-//   - 整体偏白 (默认 SLPOUT 后底色偏浅)
-//   - 灰阶断层 / 偏蓝紫 (没有 PVGAM/NVGAM)
-//   - 启动后残影 (power sequence 异常)
+// waveshare 的 esp_lcd_st7735.c 默认 init 序列不完整 (没有列/行偏移 + 默认
+// INVON 在大多数 0.96 寸 ST7735S module 上会让颜色反相). 我们在 panel init
+// 之后补一组针对 80x160 横屏的偏移 + INVON, 然后通过 esp_lcd_panel_set_gap
+// 把这两个偏移交给 panel driver, 这样后续 draw_bitmap 坐标就是 panel 逻辑
+// 坐标 (0..W-1, 0..H-1), 物理 RAM 偏移由 panel 内部加上.
 //
-// 下面这组参数与 Adafruit / Waveshare / 中景园 0.96寸 80x160 ST7789 module
-// 的出厂默认一致 (GAMMA = G2.2, power control A = 0xA4A1).
+// 默认 offset 是 (col_offset2, row_offset2) = (26, 1) (即 Arduino_GFX 那一组
+// 26, 1, 26, 1 中的最后一个), 与多数 0.96 寸 ST7735S 模组匹配; 如果你的屏
+// 显示有偏移, 在 config.h 覆盖 DISPLAY_OFFSET_X / DISPLAY_OFFSET_Y.
 // ---------------------------------------------------------------------------
-static const uint8_t ST7789_PVGAM_14[14] = {
-    0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F,
-    0x54, 0x4C, 0x18, 0x0D, 0x0B, 0x1F, 0x23
-};
-static const uint8_t ST7789_NVGAM_14[14] = {
-    0xD0, 0x04, 0x0C, 0x11, 0x13, 0x2B, 0x3F,
-    0x44, 0x51, 0x2F, 0x1F, 0x1F, 0x20, 0x23
-};
-
-static void send_st7789_vendor_init(esp_lcd_panel_io_handle_t io) {
-    const uint8_t pwctrl_a[] = { 0xA4, 0xA1 };  // Power control A
-    const uint8_t pwctrl_b[] = { 0x84, 0x12 };  // Power control B
-    const uint8_t pwctrl_c[] = { 0x02 };        // Power control C
-    esp_lcd_panel_io_tx_param(io, 0xCB, pwctrl_a, sizeof(pwctrl_a));
-    esp_lcd_panel_io_tx_param(io, 0xCF, pwctrl_b, sizeof(pwctrl_b));
-    esp_lcd_panel_io_tx_param(io, 0xED, pwctrl_c, sizeof(pwctrl_c));
-
-    const uint8_t dtca[] = { 0x97, 0x10, 0x80 };  // Driver timing control A
-    const uint8_t dtcb[] = { 0x8A, 0x01, 0x00 };  // Driver timing control B
-    esp_lcd_panel_io_tx_param(io, 0xE8, dtca, sizeof(dtca));
-    esp_lcd_panel_io_tx_param(io, 0xEA, dtcb, sizeof(dtcb));
-
-    const uint8_t pwrseq[] = { 0x00, 0x13, 0x1B, 0x33 };  // Power on/off sequence
-    esp_lcd_panel_io_tx_param(io, 0xD0, pwrseq, sizeof(pwrseq));
-
-    esp_lcd_panel_io_tx_param(io, 0xE0, ST7789_PVGAM_14, sizeof(ST7789_PVGAM_14));
-    esp_lcd_panel_io_tx_param(io, 0xE1, ST7789_NVGAM_14, sizeof(ST7789_NVGAM_14));
-
-    ESP_LOGI(TAG, "ST7789 vendor init (gamma/power) sent");
+static void send_st7735_vendor_init(esp_lcd_panel_io_handle_t io) {
+    // INVON: 多数 0.96 寸 ST7735S module 默认是反相的 (类似 ST7789)
+    esp_lcd_panel_io_tx_param(io, ST7735_INVON, NULL, 0);
+    ESP_LOGI(TAG, "ST7735 vendor init (INVON) sent");
 }
 
 
@@ -106,26 +82,26 @@ private:
         ESP_ERROR_CHECK(spi_bus_initialize(DISPLAY_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
     }
 
-    void InitializeSt7789Display() {
-        ESP_LOGI(TAG, "Install ST7789 LCD panel IO");
+    void InitializeSt7735Display() {
+        ESP_LOGI(TAG, "Install ST7735 LCD panel IO");
 
         esp_lcd_panel_io_spi_config_t io_config = {};
         io_config.cs_gpio_num = DISPLAY_SPI_CS_PIN;
         io_config.dc_gpio_num = DISPLAY_DC_PIN;
-        io_config.spi_mode = 3;  // ST7789 通常使用 SPI 模式 3
+        io_config.spi_mode = 0;  // ST7735 通常使用 SPI 模式 0
         io_config.pclk_hz = 40 * 1000 * 1000;  // 40 MHz
         io_config.trans_queue_depth = 10;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(DISPLAY_SPI_HOST, &io_config, &panel_io_));
 
-        ESP_LOGI(TAG, "Install ST7789 LCD panel driver");
+        ESP_LOGI(TAG, "Install ST7735 LCD panel driver");
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = DISPLAY_RST_PIN;
-        // 0.96 寸 ST7789 module 通常是 BGR 顺序, 若红色显示成蓝色改成 RGB.
+        // 0.96 寸 ST7735S module 通常是 BGR 顺序, 若红色显示成蓝色改成 RGB.
         panel_config.rgb_ele_order = DISPLAY_RGB_ORDER;
         panel_config.bits_per_pixel = 16;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io_, &panel_config, &panel_));
+        ESP_ERROR_CHECK(esp_lcd_new_panel_st7735(panel_io_, &panel_config, &panel_));
 
         ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
 
@@ -135,19 +111,15 @@ private:
             return;
         }
 
-        // ESP-IDF 默认 init 不发 vendor-specific 序列 (power / gamma), 这里补齐.
-        send_st7789_vendor_init(panel_io_);
+        // waveshare 默认 init 是 INVOFF, 0.96 寸 ST7735S 大多需要 INVON 才能正常显示.
+        send_st7735_vendor_init(panel_io_);
 
-        // 0.96 寸 80x160 panel 物理 GRAM 是 132x162, 有效显示窗口起点因厂家而异.
-        // 通过 esp_lcd_panel_set_gap 设置 x_gap/y_gap, panel driver 内部会把
-        // CASET/RASET 起点加上这个偏移 (draw_bitmap(x, y, ...) 实际写入
-        // RAM (x+x_gap, y+y_gap)).
-        // DISPLAY_OFFSET_X/Y 默认 (40, 0); 不同厂家屏幕需要微调, 见 config.h.
+        // 屏幕方向: 横屏 (ROTATION=1), 物理 80x160 通过 swap_xy + mirror 旋转成 160x80.
+        // splash_player 数据层做 X 方向 2x 拉伸 (src 80x80 -> dst 160x80), 不做任何旋转/镜像.
         //
-        // ST7789 0.96 寸默认 INVOFF (白底色差), 需要 invon 才能正常显示.
-        // 屏幕方向: 整体方向通过 swap_xy + mirror 控制, splash_player 数据层
-        //           做了逆时针 90 度旋转 + Y 方向 2x 拉伸.
-        // 当前配置 splash 后用 NoDisplay, panel 方向不会被 SpiLcdDisplay 再次修改.
+        // ST7735 的 col_offset/row_offset 通过 esp_lcd_panel_set_gap 注入, panel driver
+        // 内部会在 CASET/RASET 起点加上这个偏移 (draw_bitmap(x, y, ...) 实际写入
+        // RAM (x+gap_x, y+gap_y)). 不同厂家屏幕需要微调, 见 config.h.
         esp_lcd_panel_invert_color(panel_, true);
         esp_lcd_panel_swap_xy(panel_, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
@@ -159,8 +131,16 @@ private:
         ESP_LOGI(TAG, "Turning display on");
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
-        // 播放启动画面 (从嵌入的 emote-assets.bin 中加载 EAF 动画, 播放一次后黑屏)
-        moss_splash::play_splash(panel_, "start.eaf");
+        // 播放启动画面: 先播 emote-assets.bin 的 start.eaf 一次 (保留最后一帧),
+        // 然后在独立 task 中无限循环播放 emote-code.bin 的 code_scroll.eaf.
+        moss_splash::play_splash(panel_,
+                                 moss_splash::emote_assets_bin,
+                                 moss_splash::emote_assets_bin_size(),
+                                 "start.eaf");
+        moss_splash::start_loop_task(panel_,
+                                     moss_splash::emote_code_bin,
+                                     moss_splash::emote_code_bin_size(),
+                                     "code_scroll.eaf");
 
         // 不创建 SpiLcdDisplay (避免 LVGL 默认启动界面覆盖启动画面)
         display_ = new NoDisplay();
@@ -213,7 +193,7 @@ public:
         volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
         InitializeI2c();
         InitializeSpi();
-        InitializeSt7789Display();
+        InitializeSt7735Display();
         InitializeButtons();
     }
 

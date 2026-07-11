@@ -17,57 +17,175 @@ static const char* TAG = "SplashPlayer";
 namespace moss_splash {
 
 // 在屏幕上画一帧 RGB565 像素数据 (x, y 决定位置).
-// 坐标系是 panel 物理 RAM 坐标 (0..DISPLAY_WIDTH-1, 0..DISPLAY_HEIGHT-1).
-// 我们不动 panel 的 swap_xy / mirror, 只在数据层面调整方向.
+// 坐标系是 panel 逻辑坐标 (0..DISPLAY_WIDTH-1, 0..DISPLAY_HEIGHT-1).
+// panel driver 已经在内部加了 col/row offset (set_gap), 旋转/镜像由 panel MADCTL 完成.
 static void draw_rgb565(esp_lcd_panel_handle_t panel, int x, int y, int w, int h, const uint16_t* data) {
-    for (int row = 0; row < h; row++) {
-        esp_lcd_panel_draw_bitmap(panel, x, y + row, x + w, y + row + 1, data + row * w);
-    }
+    esp_lcd_panel_draw_bitmap(panel, x, y, x + w, y + h, data);
 }
 
-// 把 EAF 帧 src (frame_w x frame_h, 这里 80x80) 仅做 Y 拉伸 (每行复制 2 次) 填到 panel.
-// 不做任何旋转/镜像, 屏幕方向完全由 panel 的 swap_xy / mirror 控制.
+// 把 EAF 帧 src (frame_w x frame_h) 居中绘制到 panel 逻辑尺寸 (dst_w x dst_h,
+// 这里是 160x80 横屏), 不做任何缩放 / 旋转 / 镜像.
+// 屏幕方向完全由 panel 的 swap_xy / mirror (MADCTL) 控制.
 //
-// 公式: dst(y_dst, x_dst) = src(y_dst / 2, x_dst)
-static void build_rotated_and_stretched(
+// src 比 dst 小或相等时居中绘制, 周围填 0 (黑色);
+// src 比 dst 大时按左上角对齐并裁剪, 多余部分忽略.
+static void build_centered(
     const uint16_t* src,
     int frame_w, int frame_h,
     uint16_t* dst,
     int dst_w, int dst_h) {
-    for (int y_dst = 0; y_dst < dst_h; y_dst++) {
-        int sy = y_dst / 2;
-        for (int x_dst = 0; x_dst < dst_w; x_dst++) {
-            dst[y_dst * dst_w + x_dst] = src[sy * frame_w + x_dst];
+    std::memset(dst, 0, (size_t)dst_w * dst_h * sizeof(uint16_t));
+
+    int x_off = (dst_w - frame_w) / 2;
+    int y_off = (dst_h - frame_h) / 2;
+    if (x_off < 0) x_off = 0;
+    if (y_off < 0) y_off = 0;
+
+    const int copy_w = (frame_w < (dst_w - x_off)) ? frame_w : (dst_w - x_off);
+    const int copy_h = (frame_h < (dst_h - y_off)) ? frame_h : (dst_h - y_off);
+
+    for (int y = 0; y < copy_h; y++) {
+        const uint16_t* src_row = src + y * frame_w;
+        uint16_t* dst_row = dst + (y + y_off) * dst_w + x_off;
+        std::memcpy(dst_row, src_row, (size_t)copy_w * sizeof(uint16_t));
+    }
+}
+
+// loop 任务的上下文. 由 start_loop_task 填充, 在 task 函数中读取.
+struct LoopCtx {
+    esp_lcd_panel_handle_t panel;
+    const uint8_t* bin_base;
+    size_t bin_size;
+    const char* asset_name;
+};
+
+static volatile bool s_loop_stop_requested = false;
+static TaskHandle_t   s_loop_task = nullptr;
+
+static void loop_task_main(void* arg) {
+    LoopCtx* ctx = static_cast<LoopCtx*>(arg);
+    esp_lcd_panel_handle_t panel = ctx->panel;
+    const uint8_t* bin_base = ctx->bin_base;
+    size_t bin_size = ctx->bin_size;
+    const char* asset_name = ctx->asset_name;
+    delete ctx;
+
+    AssetInfo asset;
+    if (!find_asset_in_bin(bin_base, bin_size, asset_name, asset)) {
+        ESP_LOGE(TAG, "Asset '%s' not found in MMAP bin (%zu bytes)",
+                 asset_name, bin_size);
+        s_loop_task = nullptr;
+        vTaskDelete(nullptr);
+        return;
+    }
+    ESP_LOGI(TAG, "Loop task: found asset '%s', size=%u bytes", asset_name, asset.size);
+
+    eaf_format_handle_t parser = nullptr;
+    esp_err_t ret = eaf_init(asset.data, asset.size, &parser);
+    if (ret != ESP_OK || parser == nullptr) {
+        ESP_LOGE(TAG, "Loop task: eaf_init failed: %s", esp_err_to_name(ret));
+        s_loop_task = nullptr;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    int total_frames = eaf_get_total_frames(parser);
+    if (total_frames <= 0) {
+        ESP_LOGE(TAG, "Loop task: no frames");
+        eaf_deinit(parser);
+        s_loop_task = nullptr;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    eaf_header_t first_hdr;
+    if (eaf_get_frame_info(parser, 0, &first_hdr) != EAF_FORMAT_VALID) {
+        ESP_LOGE(TAG, "Loop task: failed to read first frame header");
+        eaf_deinit(parser);
+        s_loop_task = nullptr;
+        vTaskDelete(nullptr);
+        return;
+    }
+    const int frame_w = first_hdr.width;
+    const int frame_h = first_hdr.height;
+    const int frame_buf_size = frame_w * frame_h * sizeof(uint16_t) + 1024;
+
+    uint16_t* frame_buf = (uint16_t*)heap_caps_malloc(frame_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!frame_buf) frame_buf = (uint16_t*)malloc(frame_buf_size);
+    if (!frame_buf) {
+        ESP_LOGE(TAG, "Loop task: failed to alloc frame_buf");
+        eaf_deinit(parser);
+        eaf_free_header(&first_hdr);
+        s_loop_task = nullptr;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    const int panel_w = DISPLAY_WIDTH;
+    const int panel_h = DISPLAY_HEIGHT;
+    const int out_buf_size = panel_w * panel_h * sizeof(uint16_t);
+    uint16_t* out_buf = (uint16_t*)heap_caps_malloc(out_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out_buf) out_buf = (uint16_t*)malloc(out_buf_size);
+    if (!out_buf) {
+        ESP_LOGE(TAG, "Loop task: failed to alloc out_buf");
+        free(frame_buf);
+        eaf_deinit(parser);
+        eaf_free_header(&first_hdr);
+        s_loop_task = nullptr;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    const int fps = 30;
+    const int frame_delay_ms = 1000 / fps;
+    ESP_LOGI(TAG, "Loop task: %d frames at %d fps", total_frames, fps);
+
+    while (!s_loop_stop_requested) {
+        int64_t t_start = esp_timer_get_time();
+        for (int i = 0; i < total_frames; i++) {
+            if (s_loop_stop_requested) break;
+            std::memset(frame_buf, 0, frame_buf_size);
+            esp_err_t dr = eaf_frame_decode(parser, i, (uint8_t*)frame_buf, frame_buf_size, true);
+            if (dr != ESP_OK) {
+                ESP_LOGW(TAG, "Loop task: failed to decode frame %d", i);
+                continue;
+            }
+            build_centered(frame_buf, frame_w, frame_h, out_buf, panel_w, panel_h);
+            draw_rgb565(panel, 0, 0, panel_w, panel_h, out_buf);
+
+            int64_t t_now = esp_timer_get_time();
+            int64_t total_elapsed_ms = (t_now - t_start) / 1000;
+            int64_t expected_ms = (int64_t)(i + 1) * frame_delay_ms;
+            if (total_elapsed_ms < expected_ms) {
+                vTaskDelay(pdMS_TO_TICKS(expected_ms - total_elapsed_ms));
+            }
         }
     }
+
+    free(out_buf);
+    free(frame_buf);
+    eaf_free_header(&first_hdr);
+    eaf_deinit(parser);
+    s_loop_task = nullptr;
+    vTaskDelete(nullptr);
 }
 
-// 用黑色 (0x0000 RGB565) 填满整个 panel.
-static void fill_black(esp_lcd_panel_handle_t panel, int panel_w, int panel_h) {
-    static const uint16_t BLACK = 0x0000;
-    std::vector<uint16_t> buf(panel_w, BLACK);
-    for (int y = 0; y < panel_h; y++) {
-        esp_lcd_panel_draw_bitmap(panel, 0, y, panel_w, y + 1, buf.data());
-    }
-}
-
-void play_splash(esp_lcd_panel_handle_t panel, const char* asset_name) {
+void play_splash(esp_lcd_panel_handle_t panel,
+                 const uint8_t* bin_base, size_t bin_size,
+                 const char* asset_name) {
     if (panel == nullptr) {
         ESP_LOGE(TAG, "Invalid panel");
         return;
     }
 
-    // board.cc 已经把 panel 配置为 (mirror=false, swap=false, invert=true).
-    // 我们只负责把 EAF 数据旋转 + 拉伸到位, panel 直接 1:1 写入 ST7789 RAM.
-
     AssetInfo asset;
-    if (!find_asset(asset_name, asset)) {
-        ESP_LOGE(TAG, "Asset '%s' not found in emote-assets.bin", asset_name);
+    if (!find_asset_in_bin(bin_base, bin_size, asset_name, asset)) {
+        ESP_LOGE(TAG, "Asset '%s' not found in MMAP bin (%zu bytes)",
+                 asset_name, bin_size);
         return;
     }
     ESP_LOGI(TAG, "Found asset '%s', size=%u bytes", asset_name, asset.size);
 
-    // eaf_init 解析 EAF 文件
     eaf_format_handle_t parser = nullptr;
     esp_err_t ret = eaf_init(asset.data, asset.size, &parser);
     if (ret != ESP_OK || parser == nullptr) {
@@ -82,7 +200,6 @@ void play_splash(esp_lcd_panel_handle_t panel, const char* asset_name) {
         return;
     }
 
-    // 获取第一帧 header 拿到 width/height
     eaf_header_t first_hdr;
     if (eaf_get_frame_info(parser, 0, &first_hdr) != EAF_FORMAT_VALID) {
         ESP_LOGE(TAG, "Failed to read first frame header");
@@ -91,14 +208,10 @@ void play_splash(esp_lcd_panel_handle_t panel, const char* asset_name) {
     }
     const int frame_w = first_hdr.width;
     const int frame_h = first_hdr.height;
-    const int frame_buf_size = frame_w * frame_h * sizeof(uint16_t);
-    ESP_LOGI(TAG, "Frame size: %dx%d, buffer: %d bytes", frame_w, frame_h, frame_buf_size);
+    const int frame_buf_size = frame_w * frame_h * sizeof(uint16_t) + 1024;
 
-    // 分配 frame 解码缓冲 (用 PSRAM)
     uint16_t* frame_buf = (uint16_t*)heap_caps_malloc(frame_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!frame_buf) {
-        frame_buf = (uint16_t*)malloc(frame_buf_size);
-    }
+    if (!frame_buf) frame_buf = (uint16_t*)malloc(frame_buf_size);
     if (!frame_buf) {
         ESP_LOGE(TAG, "Failed to allocate frame buffer");
         eaf_deinit(parser);
@@ -106,17 +219,11 @@ void play_splash(esp_lcd_panel_handle_t panel, const char* asset_name) {
         return;
     }
 
-    // 用 panel 物理尺寸 (short side x long side). 即使 swap_xy=1, panel 的 draw_bitmap
-    // 接口的 x/y 仍然是 (0..W-1, 0..H-1), panel 内部会处理 swap/mirror.
-    const int panel_w = DISPLAY_WIDTH;   // 80
-    const int panel_h = DISPLAY_HEIGHT;  // 160
-
-    // 分配 output buffer (旋转+拉伸后的全屏缓冲 80x160)
+    const int panel_w = DISPLAY_WIDTH;
+    const int panel_h = DISPLAY_HEIGHT;
     const int out_buf_size = panel_w * panel_h * sizeof(uint16_t);
     uint16_t* out_buf = (uint16_t*)heap_caps_malloc(out_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!out_buf) {
-        out_buf = (uint16_t*)malloc(out_buf_size);
-    }
+    if (!out_buf) out_buf = (uint16_t*)malloc(out_buf_size);
     if (!out_buf) {
         ESP_LOGE(TAG, "Failed to allocate output buffer");
         free(frame_buf);
@@ -125,15 +232,13 @@ void play_splash(esp_lcd_panel_handle_t panel, const char* asset_name) {
         return;
     }
 
-    // 用 30 fps 播放 (可改)
     const int fps = 30;
     const int frame_delay_ms = 1000 / fps;
 
-    ESP_LOGI(TAG, "Playing %d frames at %d fps (%d ms total)",
-             total_frames, fps, total_frames * frame_delay_ms);
+    ESP_LOGI(TAG, "Playing %d frames at %d fps (%d ms) on %dx%d panel",
+             total_frames, fps, total_frames * frame_delay_ms, panel_w, panel_h);
 
     int64_t t_start = esp_timer_get_time();
-
     for (int i = 0; i < total_frames; i++) {
         std::memset(frame_buf, 0, frame_buf_size);
         esp_err_t dr = eaf_frame_decode(parser, i, (uint8_t*)frame_buf, frame_buf_size, true);
@@ -141,13 +246,9 @@ void play_splash(esp_lcd_panel_handle_t panel, const char* asset_name) {
             ESP_LOGW(TAG, "Failed to decode frame %d", i);
             continue;
         }
-
-        // 垂直拉伸 (Y 方向 2x), 填满整个 80x160 panel. 旋转/镜像交给 panel MADCTL.
-        build_rotated_and_stretched(frame_buf, frame_w, frame_h,
-                                    out_buf, panel_w, panel_h);
+        build_centered(frame_buf, frame_w, frame_h, out_buf, panel_w, panel_h);
         draw_rgb565(panel, 0, 0, panel_w, panel_h, out_buf);
 
-        // 等到下一帧
         int64_t t_now = esp_timer_get_time();
         int64_t total_elapsed_ms = (t_now - t_start) / 1000;
         int64_t expected_ms = (int64_t)(i + 1) * frame_delay_ms;
@@ -155,19 +256,34 @@ void play_splash(esp_lcd_panel_handle_t panel, const char* asset_name) {
             vTaskDelay(pdMS_TO_TICKS(expected_ms - total_elapsed_ms));
         }
     }
+    printf("SplashPlayer: asset '%s' done\n", asset_name);
 
-    ESP_LOGI(TAG, "Splash played %d frames in %lld ms, now blacking out",
-             total_frames,
-             (long long)((esp_timer_get_time() - t_start) / 1000));
-
-    // 播放完成后黑屏 (用户要求)
-    fill_black(panel, panel_w, panel_h);
-
-    // 释放
     free(out_buf);
     free(frame_buf);
     eaf_free_header(&first_hdr);
     eaf_deinit(parser);
+}
+
+void start_loop_task(esp_lcd_panel_handle_t panel,
+                     const uint8_t* bin_base, size_t bin_size,
+                     const char* asset_name) {
+    if (s_loop_task != nullptr) {
+        ESP_LOGW(TAG, "Loop task already running, not starting a new one");
+        return;
+    }
+    s_loop_stop_requested = false;
+    LoopCtx* ctx = new LoopCtx{panel, bin_base, bin_size, asset_name};
+    BaseType_t ok = xTaskCreate(loop_task_main, "splash_loop",
+                                4096, ctx, 5, &s_loop_task);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create loop task");
+        delete ctx;
+        s_loop_task = nullptr;
+    }
+}
+
+void stop_loop() {
+    s_loop_stop_requested = true;
 }
 
 }  // namespace moss_splash

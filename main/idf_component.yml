@@ -81,3 +81,4 @@ dependencies:
   ## Required IDF version
   idf:
     version: '>=5.4.0'
+  waveshare/esp_lcd_st7735: ^2.0.0

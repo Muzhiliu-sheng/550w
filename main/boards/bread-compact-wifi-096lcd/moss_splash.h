@@ -21,17 +21,23 @@ namespace moss_splash {
 
 // 嵌入的 emote-assets.bin 数据 (由 ESP-IDF 的 EMBED_FILES 在链接时提供符号)
 // ESP-IDF 生成以下符号:
-//   emote_assets_bin, _binary_emote_assets_bin_start, _binary_emote_assets_bin_end,
-//   emote_assets_bin_length
+//   emote_assets_bin, _binary_emote_assets_bin_end, emote_assets_bin_length
 extern "C" {
     extern const uint8_t emote_assets_bin[];
-    extern const uint8_t _binary_emote_assets_bin_end[];
     extern const uint32_t emote_assets_bin_length;
+
+    // 嵌入的 emote-code.bin (同上, 用于 code_scroll.eaf 启动画面)
+    extern const uint8_t emote_code_bin[];
+    extern const uint32_t emote_code_bin_length;
 }
 
-// 计算嵌入文件大小 (优先用 emote_assets_bin_length, 兜底用 _binary_emote_assets_bin_end)
+// 计算嵌入文件大小
 static inline size_t emote_assets_bin_size() {
     return (size_t)emote_assets_bin_length;
+}
+
+static inline size_t emote_code_bin_size() {
+    return (size_t)emote_code_bin_length;
 }
 
 // 解析后的 asset 信息
@@ -46,5 +52,8 @@ struct AssetInfo {
 // 在嵌入的 emote-assets.bin 中按文件名查找 asset
 // 返回 true 表示找到
 bool find_asset(const char* name, AssetInfo& out);
+
+// 在指定的 MMAP bin (base, size) 中按文件名查找 asset
+bool find_asset_in_bin(const uint8_t* base, size_t size, const char* name, AssetInfo& out);
 
 }  // namespace moss_splash
