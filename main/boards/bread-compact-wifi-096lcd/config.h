@@ -51,15 +51,23 @@
 #define DISPLAY_MIRROR_Y false
 #define DISPLAY_SWAP_XY false
 
+// ST7789 RGB/BGR 顺序: 大多数 0.96寸 ST7789 module 是 BGR. 若红色显示成蓝色, 改成 RGB.
+#ifndef DISPLAY_RGB_ORDER
+#define DISPLAY_RGB_ORDER  LCD_RGB_ELEMENT_ORDER_BGR
+#endif
+
 // 0.96寸 ST7789 panel GRAM 是 132x162, 有效显示区域起点因厂家而异:
 //   colstart = 24 / 26 / 40 / 52 都是常见值
 //   rowstart = 0 / 1 / 2 都是常见值
 // 这两个值告诉 splash_player 在画之前把 panel 的 draw_bitmap 起点平移
 // (panel driver 内部会在 CASET/RASET 加 gap).
 //
-// 这里给一个推荐默认值 (26, 0) 对应最常见的 0.96寸 ST7789 竖屏 80x160 module.
-// 如果发现屏幕左侧/上侧有几像素花屏/未铺满, 调大这两个值; 如果右侧/下侧没铺满, 调小.
-#define DISPLAY_OFFSET_X_DEFAULT  26
+// 这里给一个推荐默认值 (40, 0) 对应较常见的 0.96寸 ST7789 竖屏 80x160 module
+// (GRAM 132, 132-80=52 但实际有效 colstart 因 module 而异, 40 是常见中间值).
+// 如果发现屏幕左侧/上侧有几像素花屏/未铺满, 调大这两个值;
+// 如果右侧/下侧没铺满, 调小.
+// 常见候选: 24, 26, 40, 52.
+#define DISPLAY_OFFSET_X_DEFAULT  40
 #define DISPLAY_OFFSET_Y_DEFAULT  0
 
 // 若需要微调 colstart/rowstart, 直接覆盖下列宏即可.
