@@ -25,25 +25,10 @@ static void draw_rgb565(esp_lcd_panel_handle_t panel, int x, int y, int w, int h
     }
 }
 
-// 把 EAF 帧 src (frame_w x frame_h, 这里 80x80) 顺时针旋转 90 度 + Y 拉伸 (每行复制 2 次)
-// 渲染为 dst (dst_w x dst_h, 这里 80x160).
+// 把 EAF 帧 src (frame_w x frame_h, 这里 80x80) 仅做 Y 拉伸 (每行复制 2 次) 填到 panel.
+// 不做任何旋转/镜像, 屏幕方向完全由 panel 的 swap_xy / mirror 控制.
 //
-// 顺时针 90 度公式 (src 80x80 看作原图, 观察者视角"右旋"):
-//   src (sx, sy) -> dst (H-1-sy, sx)   (H = frame_h, dst 旋转后尺寸 HxW, 这里 80x80)
-// 反推 (dst -> src): dst(rx, ry) = src(H-1-ry, rx)
-//
-// Y 拉伸 2x: ry -> ry/2  (80 行 -> 160 行)
-// 合并:
-//   dst(y_dst, x_dst) = src(frame_h - 1 - x_dst, y_dst / 2)
-//
-// 验证 (顺时针 90度 后, src 顶部出现在屏幕右侧):
-//   dst(y_dst=0,   x_dst=0)   = src(79, 0)   (src 顶行右端) -> 屏幕左上角
-//   dst(y_dst=0,   x_dst=79)  = src(0,  0)   (src 顶行左端) -> 屏幕右上角
-//   dst(y_dst=159, x_dst=0)   = src(79, 79)  (src 底行右端) -> 屏幕左下角
-//   dst(y_dst=159, x_dst=79)  = src(0,  79)  (src 底行左端) -> 屏幕右下角
-//
-// 即 src 顶行沿 dst 顶行 (sx=79 -> dst x=0 顺时针转到左边, sx=0 -> dst x=79 到右边),
-// 整体感觉是 src 顶 → 屏幕右, src 底 → 屏幕左, 即视觉上的"右旋 90度".
+// 公式: dst(y_dst, x_dst) = src(y_dst / 2, x_dst)
 static void build_rotated_and_stretched(
     const uint16_t* src,
     int frame_w, int frame_h,
@@ -52,8 +37,7 @@ static void build_rotated_and_stretched(
     for (int y_dst = 0; y_dst < dst_h; y_dst++) {
         int sy = y_dst / 2;
         for (int x_dst = 0; x_dst < dst_w; x_dst++) {
-            int sx = frame_h - 1 - x_dst;
-            dst[y_dst * dst_w + x_dst] = src[sy * frame_w + sx];
+            dst[y_dst * dst_w + x_dst] = src[sy * frame_w + x_dst];
         }
     }
 }
