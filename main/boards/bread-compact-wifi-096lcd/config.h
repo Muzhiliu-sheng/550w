@@ -43,13 +43,32 @@
 #define DISPLAY_WIDTH   80
 #define DISPLAY_HEIGHT  160
 
-// 交换XY实现90度旋转 + 镜像校正
-#define DISPLAY_MIRROR_X true
-#define DISPLAY_MIRROR_Y true
-#define DISPLAY_SWAP_XY true
+// splash 模式不应用 panel swap_xy / mirror, 这里宏保留用于参考.
+// 这些宏通过 board.cc 控制 panel 的 MADCTL 寄存器, splash_player 数据层不做旋转,
+// 仅把 80x80 EAF 帧垂直拉伸 (每行复制 2 次) 填到 80x160 panel.
+// 推荐先用 config.h 中的 DISPLAY_SWAP_XY/MIRROR_X/MIRROR_Y 调试屏幕方向.
+#define DISPLAY_MIRROR_X false
+#define DISPLAY_MIRROR_Y false
+#define DISPLAY_SWAP_XY false
 
-#define DISPLAY_OFFSET_X  0
-#define DISPLAY_OFFSET_Y  0
+// 0.96寸 ST7789 panel GRAM 是 132x162, 有效显示区域起点因厂家而异:
+//   colstart = 24 / 26 / 40 / 52 都是常见值
+//   rowstart = 0 / 1 / 2 都是常见值
+// 这两个值告诉 splash_player 在画之前把 panel 的 draw_bitmap 起点平移
+// (panel driver 内部会在 CASET/RASET 加 gap).
+//
+// 这里给一个推荐默认值 (26, 0) 对应最常见的 0.96寸 ST7789 竖屏 80x160 module.
+// 如果发现屏幕左侧/上侧有几像素花屏/未铺满, 调大这两个值; 如果右侧/下侧没铺满, 调小.
+#define DISPLAY_OFFSET_X_DEFAULT  26
+#define DISPLAY_OFFSET_Y_DEFAULT  0
+
+// 若需要微调 colstart/rowstart, 直接覆盖下列宏即可.
+#ifndef DISPLAY_OFFSET_X
+#define DISPLAY_OFFSET_X  DISPLAY_OFFSET_X_DEFAULT
+#endif
+#ifndef DISPLAY_OFFSET_Y
+#define DISPLAY_OFFSET_Y  DISPLAY_OFFSET_Y_DEFAULT
+#endif
 
 #define DISPLAY_BACKLIGHT_PIN     GPIO_NUM_21
 #define DISPLAY_BACKLIGHT_OUTPUT_INVERT false

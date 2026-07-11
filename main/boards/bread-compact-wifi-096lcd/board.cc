@@ -9,6 +9,7 @@
 #include "i2c_device.h"
 #include "assets/lang_config.h"
 #include "backlight.h"
+#include "splash_player.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
@@ -88,21 +89,36 @@ private:
             return;
         }
         
-        // ST7789颜色反转设置（根据屏幕可能需要调整为false）
+        // ST7789 0.96寸 80x160 panel 物理 GRAM 是 132x162, 有效显示窗口起点因厂家而异.
+// 我们要在 panel RAM 上写入 80x160 数据, 让其覆盖屏幕 80x160 可见区域.
+// 通过 esp_lcd_panel_set_gap 设置 x_gap/y_gap, panel driver 内部会把 CASET/RASET 起点加上
+// 这个偏移 (i.e. draw_bitmap(x, y, ...) 实际写入 RAM (x+x_gap, y+y_gap)).
+// DISPLAY_OFFSET_X 默认 26, DISPLAY_OFFSET_Y 默认 0; 不同厂家屏幕需要微调, 见 config.h.
+//
+// ST7789 0.96寸 默认 INVOFF 状态 (白底色差), 需要 invon 才能正常显示.
+// panel 方向: 整体方向通过 swap_xy + mirror 控制, splash_player 数据层仅做 Y 拉伸.
+// 具体 MADCTL 由 (swap_xy, mirror_x, mirror_y) 决定:
+//   swap_xy=false mirror_x=false mirror_y=false -> MADCTL=0x00  (左上原点, 列从左到右, 行从上到下)
+//   swap_xy=false mirror_x=true  mirror_y=false -> MADCTL=0x20  (X 翻转, 水平镜像)
+//   swap_xy=false mirror_x=false mirror_y=true  -> MADCTL=0x80  (Y 翻转, 垂直镜像)
+//   swap_xy=true  mirror_x=true  mirror_y=true  -> MADCTL=0xE0  (顺时针 90度 + X/Y 都翻)
+// 注意: 当前配置 splash 后用 NoDisplay, panel 方向不会被 SpiLcdDisplay 再次修改.
         esp_lcd_panel_invert_color(panel_, true);
         esp_lcd_panel_swap_xy(panel_, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-
-        // 设置显示区域偏移（0.96寸ST7789不需要额外偏移）
         esp_lcd_panel_set_gap(panel_, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y);
+        ESP_LOGI(TAG, "Panel: invert=true swap_xy=%d mirror_x=%d mirror_y=%d offset=(%d,%d)",
+                 (int)DISPLAY_SWAP_XY, (int)DISPLAY_MIRROR_X, (int)DISPLAY_MIRROR_Y,
+                 (int)DISPLAY_OFFSET_X, (int)DISPLAY_OFFSET_Y);
 
         ESP_LOGI(TAG, "Turning display on");
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
-        display_ = new SpiLcdDisplay(panel_io_, panel_,
-                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
-                                    DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
-                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        // 播放启动画面 (从嵌入的 emote-assets.bin 中加载 EAF 动画, 播放一次后黑屏)
+        moss_splash::play_splash(panel_, "start.eaf");
+
+        // 不创建 SpiLcdDisplay (避免 LVGL 默认启动界面覆盖启动画面)
+        display_ = new NoDisplay();
     }
 
     void InitializeButtons() {
