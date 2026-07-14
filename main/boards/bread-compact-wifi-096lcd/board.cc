@@ -11,6 +11,7 @@
 #include "backlight.h"
 #include "splash_player.h"
 #include "moss_splash.h"
+#include "moss_spi_lcd_display.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
@@ -131,19 +132,24 @@ private:
         ESP_LOGI(TAG, "Turning display on");
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
-        // 播放启动画面: 先播 emote-assets.bin 的 start.eaf 一次 (保留最后一帧),
-        // 然后在独立 task 中无限循环播放 emote-code.bin 的 code_scroll.eaf.
+        // 播放一次性开机画面 (保留最后一帧, 此时屏幕已被 splash 占满)
+        // 然后交给 LVGL 接管: 它会创建 canvas 把 splash 动画作为底层图像显示 + 弹窗在上面叠加.
         moss_splash::play_splash(panel_,
                                  moss_splash::emote_assets_bin,
                                  moss_splash::emote_assets_bin_size(),
                                  "start.eaf");
-        moss_splash::start_loop_task(panel_,
-                                     moss_splash::emote_code_bin,
-                                     moss_splash::emote_code_bin_size(),
-                                     "code_scroll.eaf");
 
-        // 不创建 SpiLcdDisplay (避免 LVGL 默认启动界面覆盖启动画面)
-        display_ = new NoDisplay();
+        display_ = new MossSpiLcdDisplay(panel_io_, panel_,
+                                         DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                         DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
+                                         DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y,
+                                         DISPLAY_SWAP_XY);
+        // MossSpiLcdDisplay 构造内部会:
+        //   1) lv_init + lvgl_port + 创建 canvas (canvas 背景 = splash 循环画的 PSRAM framebuffer)
+        //   2) 启 splash loop task (画到 bg_buf, 完成后置 dirty 标志)
+        //   3) 注册 LVGL timer 把 dirty 同步给 LVGL invalidate
+        // 4) 第一条 status 文字显示在 canvas 之上, sticky (永远不消失, 状态变化时仅换文字)
+        display_->SetStatus(Lang::Strings::INITIALIZING);
     }
 
     void InitializeButtons() {

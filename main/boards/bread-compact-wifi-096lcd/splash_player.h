@@ -5,22 +5,56 @@
 
 namespace moss_splash {
 
-// 在指定的 MMAP bin (base, size) 中查找 EAF 动画并播放一次
-// panel: ST7735 panel handle (必须已经初始化)
-// base, size: 嵌入的 MMAP bin 起始与长度 (例如 emote_code_bin / emote_code_bin_length)
-// asset_name: EAF 名称 (例如 "code_scroll.eaf")
-// 阻塞调用 - 整个动画播完后返回 (最后一帧保留在屏幕上)
+// 对话框文字状态 - splash task 每帧读取后直接画到 panel.
+// 由 MossSpiLcdDisplay 写入, splash task 读取.
+// 写入端持可重入锁 (单写者) 或原子写即可, 读取者 (splash task) 拿到 snapshot
+// 后复制再画, 不需要强同步 - 短暂不一致人眼也看不出.
+struct DialogState {
+    bool active;
+    uint16_t color;   // RGB565
+    char title[40];   // 主文字 (centered)
+};
+
+const int DIALOG_TITLE_MAX = sizeof(DialogState::title) - 1;
+
+// 在 MMAP bin (base, size) 中查找 EAF 动画并播放一次.
+// panel: ST7735 panel handle (已经初始化).
+// base, size: 嵌入的 MMAP bin (例如 emote_code_bin / emote_code_bin_length).
+// asset_name: EAF 名称 (例如 "start.eaf").
+// 阻塞调用 - 整个动画播完后返回 (最后一帧保留在屏幕上).
 void play_splash(esp_lcd_panel_handle_t panel,
                  const uint8_t* bin_base, size_t bin_size,
                  const char* asset_name);
 
-// 无限循环播放 (例如 code_scroll). 在独立 FreeRTOS task 中运行, 函数立即返回.
-// 任务会一直循环绘制, 直到 stop_loop() 被调用.
-void start_loop_task(esp_lcd_panel_handle_t panel,
+// 无限循环播放 (例如 code_scroll).
+//
+// 每帧: 解码 EAF -> frame_buf (src w x h) -> 居中 blend 到 out_buf (panel_w x panel_h) -> 在
+// out_buf 上叠加对话框文字 (从 *dialog_state_ptr 读取) -> panel_draw_bitmap.
+//
+// *dialog_state_ptr (可选) - 若非 nullptr, 每帧读取 dialog 文字, 写到 out_buf 上.
+//                              若 nullptr, 不画 dialog.
+//
+// 注意事项:
+// - 启动后函数立即返回, 任务由独立 FreeRTOS task 运行.
+// - panel 和 out_buf 在整个 loop 期间必须保持有效 (display 子类生命周期内).
+// - 调用方负责: panel 初始化完成; out_buf 分配足够 (panel_w * panel_h * 2 字节, PSRAM 推荐).
+struct LoopConfig {
+    esp_lcd_panel_handle_t panel = nullptr;
+    uint16_t* out_buf = nullptr;
+    int panel_w = 0;
+    int panel_h = 0;
+    const DialogState* dialog_state_ptr = nullptr;  // 可选, nullptr = 不画 dialog
+};
+
+void start_loop_task(const LoopConfig& cfg,
                      const uint8_t* bin_base, size_t bin_size,
                      const char* asset_name);
 
 // 请求停止 loop 任务 (仅置标志, 任务会在当前帧结束后退出).
 void stop_loop();
+
+// 跨 task 安全地更新 DialogState (临界区保护, splash task 与外部调用).
+// title 会被截断到 DIALOG_TITLE_MAX 字节.
+void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color);
 
 }  // namespace moss_splash
