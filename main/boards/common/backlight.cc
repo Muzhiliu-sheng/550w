@@ -81,11 +81,18 @@ void Backlight::OnTransitionTimer() {
     }
 }
 
+// 用 LEDC_TIMER_2 / LEDC_CHANNEL_2，避免和以下硬件单元撞同一个 LEDC 资源：
+//   - LampEyeDevice (LEDC_TIMER_0 / LEDC_CHANNEL_0, GPIO15)
+//   - EyeMotorDevice (LEDC_TIMER_1 / LEDC_CHANNEL_1, GPIO9)
+//   - GpioLed       (LEDC_TIMER_1 / LEDC_CHANNEL_0)
+// 之前共用 LEDC_TIMER_0/CHANNEL_0 会让背光 PWM 同时驱动 GPIO15（呼吸灯），
+// LampEyeDevice::StopBreathing() 里 SetDuty(0) 也会把背光 duty 一起清零，
+// 表现为"启动 → 呼吸灯亮 + 关闭呼吸灯 → 屏也灭"。
 PwmBacklight::PwmBacklight(gpio_num_t pin, bool output_invert, uint32_t freq_hz) : Backlight() {
     const ledc_timer_config_t backlight_timer = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .duty_resolution = LEDC_TIMER_10_BIT,
-        .timer_num = LEDC_TIMER_0,
+        .timer_num = LEDC_TIMER_2,
         .freq_hz = freq_hz, //背光pwm频率需要高一点，防止电感啸叫
         .clk_cfg = LEDC_AUTO_CLK,
         .deconfigure = false
@@ -96,9 +103,9 @@ PwmBacklight::PwmBacklight(gpio_num_t pin, bool output_invert, uint32_t freq_hz)
     const ledc_channel_config_t backlight_channel = {
         .gpio_num = pin,
         .speed_mode = LEDC_LOW_SPEED_MODE,
-        .channel = LEDC_CHANNEL_0,
+        .channel = LEDC_CHANNEL_2,
         .intr_type = LEDC_INTR_DISABLE,
-        .timer_sel = LEDC_TIMER_0,
+        .timer_sel = LEDC_TIMER_2,
         .duty = 0,
         .hpoint = 0,
         .flags = {
@@ -109,13 +116,13 @@ PwmBacklight::PwmBacklight(gpio_num_t pin, bool output_invert, uint32_t freq_hz)
 }
 
 PwmBacklight::~PwmBacklight() {
-    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, 0);
 }
 
 void PwmBacklight::SetBrightnessImpl(uint8_t brightness) {
     // LEDC resolution set to 10bits, thus: 100% = 1023
     uint32_t duty_cycle = (1023 * brightness) / 100;
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty_cycle);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, duty_cycle);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2);
 }
 
