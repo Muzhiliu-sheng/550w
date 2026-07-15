@@ -24,6 +24,76 @@ static const char* TAG = "SplashPlayer";
 LV_FONT_DECLARE(font_puhui_basic_14_1);
 static const lv_font_t* s_font = &font_puhui_basic_14_1;
 
+// 启动时立即打印字体结构 (用于诊断 glyph_dsc / bitmap 路径是否正确).
+// 注意: ESP-IDF 链接器不保证 __attribute__((constructor)) 被加到 .ctors,
+// 所以这里改成 lazy init, 由 init_font_diag() 在 play_splash 入口处调一次.
+static void do_font_diag(void) {
+    ESP_LOGI(TAG, "FONT_INIT font=%p line_height=%d base_line=%d static_bitmap=%d",
+             (void*)s_font, s_font->line_height, s_font->base_line, s_font->static_bitmap);
+    const lv_font_fmt_txt_dsc_t* fdsc = (const lv_font_fmt_txt_dsc_t*)s_font->dsc;
+    if (!fdsc) {
+        ESP_LOGE(TAG, "FONT_INIT fdsc is null!");
+        return;
+    }
+    ESP_LOGI(TAG, "FONT_INIT bpp=%d bitmap_format=0x%x cmap_num=%d stride=%d",
+             fdsc->bpp, fdsc->bitmap_format, fdsc->cmap_num, fdsc->stride);
+    for (uint32_t i = 0; i < fdsc->cmap_num; i++) {
+        ESP_LOGI(TAG, "FONT_INIT cmap[%u] type=0x%x range_start=0x%x range_length=%d glyph_id_start=%d",
+                 i, fdsc->cmaps[i].type, fdsc->cmaps[i].range_start,
+                 fdsc->cmaps[i].range_length, fdsc->cmaps[i].glyph_id_start);
+    }
+    // 测试: ASCII 'A' (0x41)
+    lv_font_glyph_dsc_t gA;
+    if (lv_font_get_glyph_dsc(s_font, &gA, 'A', 0)) {
+        ESP_LOGI(TAG, "FONT_INIT 'A' gid=%u adv_w=%u box=%dx%d ofs=(%d,%d) stride=%d",
+                 gA.gid.index, gA.adv_w, gA.box_w, gA.box_h, gA.ofs_x, gA.ofs_y, gA.stride);
+        if (gA.gid.index > 0 && gA.gid.index < 0x10000) {
+            const lv_font_fmt_txt_glyph_dsc_t* g = &fdsc->glyph_dsc[gA.gid.index];
+            const uint8_t* bm = &fdsc->glyph_bitmap[g->bitmap_index];
+            int n = ((gA.box_w + 7) / 8) * gA.box_h;
+            if (n > 32) n = 32;
+            char hex[160];
+            int off = 0;
+            for (int i = 0; i < n; i++) {
+                off += snprintf(hex + off, sizeof(hex) - off, "%02x ", bm[i]);
+            }
+            ESP_LOGI(TAG, "FONT_INIT 'A' bitmap_index=%u first %d bytes: %s",
+                     g->bitmap_index, n, hex);
+        }
+    } else {
+        ESP_LOGE(TAG, "FONT_INIT 'A' get_glyph_dsc FAILED");
+    }
+    // 测试: 中文字符 '警' (U+8B66)
+    lv_font_glyph_dsc_t gCjk;
+    if (lv_font_get_glyph_dsc(s_font, &gCjk, 0x8B66, 0)) {
+        ESP_LOGI(TAG, "FONT_INIT '警' gid=%u adv_w=%u box=%dx%d ofs=(%d,%d) stride=%d",
+                 gCjk.gid.index, gCjk.adv_w, gCjk.box_w, gCjk.box_h,
+                 gCjk.ofs_x, gCjk.ofs_y, gCjk.stride);
+        if (gCjk.gid.index > 0 && gCjk.gid.index < 0x10000) {
+            const lv_font_fmt_txt_glyph_dsc_t* g = &fdsc->glyph_dsc[gCjk.gid.index];
+            const uint8_t* bm = &fdsc->glyph_bitmap[g->bitmap_index];
+            int n = ((gCjk.box_w + 7) / 8) * gCjk.box_h;
+            if (n > 64) n = 64;
+            char hex[300];
+            int off = 0;
+            for (int i = 0; i < n; i++) {
+                off += snprintf(hex + off, sizeof(hex) - off, "%02x ", bm[i]);
+            }
+            ESP_LOGI(TAG, "FONT_INIT '警' bitmap_index=%u first %d bytes: %s",
+                     g->bitmap_index, n, hex);
+        }
+    } else {
+        ESP_LOGE(TAG, "FONT_INIT '警' get_glyph_dsc FAILED");
+    }
+}
+
+static void init_font_diag(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    do_font_diag();
+}
+
 namespace moss_splash {
 
 // ============ 科技终端弹窗渲染 ============
@@ -41,6 +111,20 @@ static constexpr int kDialogTitleBaseline = 11; // title baseline 相对于 box_
 static constexpr int kDialogBodyBaseline = 25; // body baseline 相对于 box_y
 static constexpr int kDialogSepLineY = 13;    // 分隔线 y 相对于 box_y
 static constexpr int kDialogCornerSize = 3;
+
+// esp_lcd_panel_draw_bitmap 默认 SPI 大端序发送 RGB565 (MSB 先) ->
+// 必须把像素字节序 swap 后写到 dst. 否则每个像素的低 8 位先发, 高 8 位后发,
+//   导致颜色错位, 文字水平镜像.
+static inline uint16_t rgb565_to_be(uint16_t v) {
+    return (uint16_t)((v >> 8) | (v << 8));
+}
+
+// 主题颜色 (不透明黑色背景 + 白色边框 + 白色文字)
+static constexpr uint16_t kDialogBg      = 0x0000;   // 纯黑 (不透明, 整块弹窗)
+static constexpr uint16_t kDialogFrame   = 0xFFFF;   // 纯白边框
+static constexpr uint16_t kDialogTitle   = 0xFFFF;   // 纯白标题
+static constexpr uint16_t kDialogBody    = 0xDEFB;   // 浅灰白正文 #DEDEDE
+static constexpr uint16_t kDialogAccent  = 0xFFFF;   // 纯白角括号
 
 // 把 0-255 的 alpha 转换为 RGB565 中一个通道的权重因子 (0-32).
 static inline uint8_t blend_channel(uint8_t fg, uint8_t bg, uint8_t alpha) {
@@ -78,12 +162,13 @@ static void blend_rect(uint16_t* dst, int dst_w, int dst_h,
             uint8_t r = blend_channel(r_fg, r_bg, alpha);
             uint8_t g = blend_channel(g_fg, g_bg, alpha);
             uint8_t b = blend_channel(b_fg, b_bg, alpha);
+            // 写 dst 时按 panel LE 序 (EAF 解码 swap_bytes=true 已经转 LE 了).
             row_ptr[col] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
         }
     }
 }
 
-// 画单个像素 (用于边框、角括号)
+// 画单个像素 (用于边框、角括号). 直接 LE 写入.
 static inline void plot_pixel(uint16_t* dst, int dst_w, int dst_h,
                               int x, int y, uint16_t color) {
     if (x < 0 || x >= dst_w || y < 0 || y >= dst_h) return;
@@ -186,75 +271,56 @@ static void draw_glow_vline(uint16_t* dst, int dst_w, int dst_h,
 }
 
 // 画整个弹窗 (科技终端风格).
-// 背景: 半透明深色, 带发光边框 + 四角括号 + title/body 文字.
-// box: 弹窗矩形 (居中于 dst)
-// color: 主色调 (RGB565).
-// title/body: 文字内容.
+// 主题: 黑色半透背景 + 白色边框 + 白色文字. 通用入参 `color` 保留以兼容
+// 上层 priority 颜色编码 (info/warning/error), 但视觉上统一呈现为白文字白边.
 static void draw_dialog_box(uint16_t* dst, int dst_w, int dst_h,
                             int box_x, int box_y, int box_w, int box_h,
                             uint16_t color,
                             const char* title, const char* body) {
-    // ---- 0. 颜色分解 ----
-    // 从原始 RGB565 提取并 expand 到 8-bit (用于前景色)
-    uint8_t r_c = (color >> 11) * 255 / 31;
-    uint8_t g_c = ((color >> 5) & 0x3F) * 255 / 63;
-    uint8_t b_c = (color & 0x1F) * 255 / 31;
-    // dim_color: 直接右移 1 位 (从原始 16-bit)
-    uint16_t dim_color = color >> 1;
-    // inner_color: 按比例暗化 (~30%)
-    uint16_t inner_color =
-        (uint16_t)(((((color >> 11) * 5 / 16) & 0x1F) << 11)
-                  | ((((color >> 5) & 0x3F) * 5 / 16) << 5)
-                  | ((color & 0x1F) * 5 / 16));
+    (void)color; // 视觉上不区分, 全用白色
 
-    // ---- 1. 半透明背景 ----
-    // 纯黑背景 + 顶部 title bar 稍亮的蓝黑色
-    uint16_t bg_dark = 0x0510;   // 深邃黑
-    uint16_t bg_title = 0x1830;  // 标题栏 (蓝黑)
+    // ---- 1. 不透明背景 (整块弹窗统一纯黑, 不分 title/body) ----
+    blend_rect(dst, dst_w, dst_h, box_x, box_y, box_w, box_h,
+               kDialogBg, 255);
 
-    // 标题栏区域
-    blend_rect(dst, dst_w, dst_h, box_x, box_y, box_w, kDialogTitleBarH, bg_title, 200);
-    // 正文区域 (更暗)
-    blend_rect(dst, dst_w, dst_h, box_x, box_y + kDialogTitleBarH,
-                box_w, box_h - kDialogTitleBarH, bg_dark, 195);
+    // ---- 2. 边框 (双层: 外圈纯白 1px, 内圈略暗) ----
+    // 外层
+    draw_hline(dst, dst_w, dst_h, box_x, box_x + box_w - 1, box_y,           kDialogFrame);
+    draw_hline(dst, dst_w, dst_h, box_x, box_x + box_w - 1, box_y + box_h - 1, kDialogFrame);
+    draw_vline(dst, dst_w, dst_h, box_x,           box_y, box_y + box_h - 1,   kDialogFrame);
+    draw_vline(dst, dst_w, dst_h, box_x + box_w - 1, box_y, box_y + box_h - 1, kDialogFrame);
+    // 内圈 1px 偏暗
+    uint16_t inner = (uint16_t)((kDialogFrame >> 1) & 0x7BEF);
+    draw_hline(dst, dst_w, dst_h, box_x + 1, box_x + box_w - 2, box_y + 1,         inner);
+    draw_hline(dst, dst_w, dst_h, box_x + 1, box_x + box_w - 2, box_y + box_h - 2, inner);
+    draw_vline(dst, dst_w, dst_h, box_x + 1, box_y + 1, box_y + box_h - 2,         inner);
+    draw_vline(dst, dst_w, dst_h, box_x + box_w - 2, box_y + 1, box_y + box_h - 2, inner);
 
-    // ---- 2. 边框: 双层 ----
-    // 外层: 主色发光线 (2px 宽模拟 glow)
-    draw_hline(dst, dst_w, dst_h, box_x, box_x + box_w - 1, box_y,           color);
-    draw_hline(dst, dst_w, dst_h, box_x, box_x + box_w - 1, box_y + box_h - 1, color);
-    draw_vline(dst, dst_w, dst_h, box_x,           box_y, box_y + box_h - 1,   color);
-    draw_vline(dst, dst_w, dst_h, box_x + box_w - 1, box_y, box_y + box_h - 1, color);
-    // 第二圈 glow
-    draw_hline(dst, dst_w, dst_h, box_x + 1, box_x + box_w - 2, box_y + 1,         inner_color);
-    draw_hline(dst, dst_w, dst_h, box_x + 1, box_x + box_w - 2, box_y + box_h - 2, inner_color);
-    draw_vline(dst, dst_w, dst_h, box_x + 1, box_y + 1, box_y + box_h - 2,         inner_color);
-    draw_vline(dst, dst_w, dst_h, box_x + box_w - 2, box_y + 1, box_y + box_h - 2, inner_color);
-
-    // ---- 3. 四角科技括号 ----
-    draw_corner(dst, dst_w, dst_h, box_x + 1,           box_y + 1,           0, color);
-    draw_corner(dst, dst_w, dst_h, box_x + box_w - 2,  box_y + 1,           1, color);
-    draw_corner(dst, dst_w, dst_h, box_x + 1,           box_y + box_h - 2,  2, color);
-    draw_corner(dst, dst_w, dst_h, box_x + box_w - 2,  box_y + box_h - 2,  3, color);
+    // ---- 3. 四角科技括号 (白色) ----
+    draw_corner(dst, dst_w, dst_h, box_x + 1,           box_y + 1,           0, kDialogAccent);
+    draw_corner(dst, dst_w, dst_h, box_x + box_w - 2,  box_y + 1,           1, kDialogAccent);
+    draw_corner(dst, dst_w, dst_h, box_x + 1,           box_y + box_h - 2,  2, kDialogAccent);
+    draw_corner(dst, dst_w, dst_h, box_x + box_w - 2,  box_y + box_h - 2,  3, kDialogAccent);
 
     // ---- 4. 标题栏分隔线 ----
     draw_hline(dst, dst_w, dst_h, box_x + 2, box_x + box_w - 3,
-               box_y + kDialogSepLineY, inner_color);
+               box_y + kDialogSepLineY, kDialogAccent);
 
-    // 右侧状态指示灯 (右上角内部)
+    // 右侧状态指示灯 (右上角内部小方块)
     int dot_x = box_x + box_w - 6;
     int dot_y = box_y + 4;
-    blend_rect(dst, dst_w, dst_h, dot_x, dot_y, 3, 3, color, 240);
+    blend_rect(dst, dst_w, dst_h, dot_x, dot_y, 3, 3, kDialogAccent, 255);
 
-    // ---- 5. 标题文字 ----
+    // ---- 5. 标题文字 (纯白) ----
     if (title != nullptr && title[0] != '\0') {
         int title_y = box_y + kDialogTitleBaseline;
-        draw_text_centered(dst, dst_w, dst_h, title_y, title, color);
+        draw_text_centered(dst, dst_w, dst_h, title_y, title, kDialogTitle);
     }
 
-    // ---- 6. 正文文字 ----
+    // ---- 6. 正文文字 (灰白) ----
     if (body != nullptr && body[0] != '\0') {
         int body_y = box_y + kDialogBodyBaseline;
-        draw_text_centered(dst, dst_w, dst_h, body_y, body, dim_color);
+        draw_text_centered(dst, dst_w, dst_h, body_y, body, kDialogBody);
     }
 }
 
@@ -310,45 +376,97 @@ static void build_centered(
 // 字体度量.
 static const int kFontH = 18;  // font_puhui_basic_14_1 line_height
 
-// 用 LVGL 字体 API 获取 raw packed bitmap (bpp=1) 然后自行解包.
-// 这种方式避开了 lv_font_get_bitmap_fmt_txt 复杂的 draw_buf 输出逻辑.
-// 注意: 必须用 lv_font_get_glyph_static_bitmap 而不是 lv_font_get_glyph_bitmap,
-// 因为后者的 wrapper 会强制覆盖 req_raw_bitmap=1 并使用 nullptr draw_buf, 导致崩溃.
+// 直接通过 dsc->gid.index 找 packed bitmap, 完全绕开 wrapper.
+// lv_font_get_glyph_bitmap 的 wrapper 会强行重置 req_raw_bitmap=0,
+// lv_font_get_glyph_static_bitmap 又检查 static_bitmap 标志位 (我们的字体这个是 0).
+// 我们直接读 (lv_font_t*)->dsc 拿到的 lv_font_fmt_txt_dsc_t 然后查表.
+static const uint8_t* get_packed_bitmap(const lv_font_glyph_dsc_t* g_dsc) {
+    if (g_dsc == nullptr) return nullptr;
+    const lv_font_t* font = g_dsc->resolved_font;
+    if (font == nullptr) return nullptr;
+    const lv_font_fmt_txt_dsc_t* fdsc = (const lv_font_fmt_txt_dsc_t*)font->dsc;
+    if (fdsc == nullptr) return nullptr;
+    uint32_t gid = g_dsc->gid.index;
+    if (gid == 0) return nullptr;            // 0 = not found (lvgl convention)
+    // 这块字体的 glyph_dsc 数组足够长, 没有暴露的 glyph_cnt 字段;
+    // 根据 font_puhui_basic_14_1_data.c 的 cmap, 最大 gid 远小于几十万.
+    const lv_font_fmt_txt_glyph_dsc_t* g = &fdsc->glyph_dsc[gid];
+    return &fdsc->glyph_bitmap[g->bitmap_index];
+}
+
+// 统计渲染失败的字形, 用于诊断.
+static void report_missing_glyph(uint32_t unicode) {
+    static uint32_t s_missing[8] = {0};
+    static int s_missing_count = 0;
+    for (int i = 0; i < s_missing_count; i++) {
+        if (s_missing[i] == unicode) return;
+    }
+    if (s_missing_count < 8) {
+        s_missing[s_missing_count++] = unicode;
+    }
+    ESP_LOGW(TAG, "GLYPH_MISS unicode=0x%04X (not in font cmap)", unicode);
+}
+
+// 一次性诊断: 打印 font / glyph_dsc 关键信息, 用于确认布局.
+static void diag_font_and_glyph(const lv_font_glyph_dsc_t* g_dsc) {
+    static int s_done = 0;
+    if (s_done) return;
+    s_done = 1;
+    const lv_font_t* fp = g_dsc->resolved_font;
+    ESP_LOGI(TAG, "FONT_DIAG font=%p line_height=%d base_line=%d static_bitmap=%d",
+             (void*)fp, fp ? fp->line_height : 0, fp ? fp->base_line : 0,
+             fp ? fp->static_bitmap : 0);
+    const lv_font_fmt_txt_dsc_t* fdsc = (const lv_font_fmt_txt_dsc_t*)(fp ? fp->dsc : NULL);
+    if (!fdsc) {
+        ESP_LOGE(TAG, "FONT_DIAG fdsc is null!");
+        return;
+    }
+    ESP_LOGI(TAG, "FONT_DIAG bpp=%d bitmap_format=0x%x cmap_num=%d stride=%d",
+             fdsc->bpp, fdsc->bitmap_format, fdsc->cmap_num, fdsc->stride);
+    for (uint32_t i = 0; i < fdsc->cmap_num && i < 4; i++) {
+        ESP_LOGI(TAG, "FONT_DIAG cmap[%d] type=0x%x range_start=0x%x range_length=%d glyph_id_start=%d",
+                 i, fdsc->cmaps[i].type, fdsc->cmaps[i].range_start,
+                 fdsc->cmaps[i].range_length, fdsc->cmaps[i].glyph_id_start);
+    }
+
+    // font 文件里 cmap 范围 + glyph_dsc 数组大小, 我们只看前 5 个.
+    for (uint32_t i = 1; i <= 5; i++) {
+        const lv_font_fmt_txt_glyph_dsc_t* g = &fdsc->glyph_dsc[i];
+        ESP_LOGI(TAG, "FONT_DIAG glyph[%u]: adv_w=%u box=%dx%d ofs=(%d,%d) bitmap_index=%u",
+                 i, g->adv_w, g->box_w, g->box_h, g->ofs_x, g->ofs_y, g->bitmap_index);
+    }
+}
+
 static void draw_glyph(uint16_t* dst, int dst_w, int dst_h,
                       int x_left, int y_top, const lv_font_glyph_dsc_t* g_dsc, uint16_t color) {
     if (g_dsc == nullptr || g_dsc->box_w <= 0 || g_dsc->box_h <= 0) {
         return;
     }
 
-    // 通过 lv_font_get_glyph_static_bitmap 获取原始 packed 1-bpp bitmap.
-    // 这个函数内部调用 font->get_glyph_bitmap 时保留 req_raw_bitmap=1,
-    // LVGL 在 line 100 路径直接返回原始 packed bitmap 指针.
-    lv_font_glyph_dsc_t dsc_local = *g_dsc;
-    const uint8_t* packed = (const uint8_t*)lv_font_get_glyph_static_bitmap(&dsc_local);
+    diag_font_and_glyph(g_dsc);
+
+    const uint8_t* packed = get_packed_bitmap(g_dsc);
     if (packed == nullptr) return;
 
-    // 1-bpp packed: 每字节 8 像素 (MSB first). 每行按 g_dsc->stride 字节对齐.
-    uint16_t src_stride_bytes = g_dsc->stride;  // 由 lv_font_get_glyph_dsc_fmt_txt 设置: LV_ROUND_UP(box_w, font_dsc.stride)
+    uint16_t src_stride_bytes = g_dsc->stride;
     if (src_stride_bytes == 0) src_stride_bytes = (g_dsc->box_w + 7) / 8;
 
-    // RGB565 -> 8-bit expand
     uint8_t r_fg = ((color >> 11) * 255 + 15) / 31;
     uint8_t g_fg = (((color >> 5) & 0x3F) * 255 + 31) / 63;
     uint8_t b_fg = ((color & 0x1F) * 255 + 15) / 31;
 
-    int drawn_pixels = 0;
+    int drawn = 0;
+    int off_pixels = 0;
     for (int row = 0; row < (int)g_dsc->box_h; row++) {
         int dy = y_top + g_dsc->ofs_y + row;
         if (dy < 0 || dy >= dst_h) continue;
         const uint8_t* packed_row = packed + row * src_stride_bytes;
         for (int col = 0; col < (int)g_dsc->box_w; col++) {
             int dx = x_left + g_dsc->ofs_x + col;
-            if (dx < 0 || dx >= dst_w) continue;
-            // 1-bpp 解码: MSB first
+            if (dx < 0 || dx >= dst_w) { off_pixels++; continue; }
             uint8_t bit = (packed_row[col >> 3] >> (7 - (col & 7))) & 1;
-            if (bit == 0) continue;  // 透明像素跳过
+            if (bit == 0) continue;
 
-            // 1-bpp 全黑: alpha=255, 直接用前景色覆盖
             uint16_t bg_color = dst[dy * dst_w + dx];
             uint8_t r_bg = ((bg_color >> 11) * 255 + 15) / 31;
             uint8_t g_bg = (((bg_color >> 5) & 0x3F) * 255 + 31) / 63;
@@ -358,13 +476,39 @@ static void draw_glyph(uint16_t* dst, int dst_w, int dst_h,
             uint8_t g = (g_fg * 255 + g_bg * 0 + 127) / 255;
             uint8_t b = (b_fg * 255 + b_bg * 0 + 127) / 255;
             dst[dy * dst_w + dx] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-            drawn_pixels++;
+            drawn++;
         }
+    }
+
+    // 低频日志: 每 64 个字形打一次 summary (避免日志洪水).
+    static uint32_t s_glyph_seq = 0;
+    s_glyph_seq++;
+    if ((s_glyph_seq & 63) == 0) {
+        ESP_LOGI(TAG, "GLYPH seq=%u gid=%u box=%dx%d ofs=(%d,%d) adv_w=%u drawn=%d",
+                 s_glyph_seq, g_dsc->gid.index, g_dsc->box_w, g_dsc->box_h,
+                 g_dsc->ofs_x, g_dsc->ofs_y, g_dsc->adv_w, drawn);
+    }
+    // 如果一个字形都没画出来, 总是打 warning
+    if (drawn == 0 && g_dsc->box_w >= 2) {
+        ESP_LOGW(TAG, "GLYPH_EMPTY gid=%u box=%dx%d stride=%u off=%d",
+                 g_dsc->gid.index, g_dsc->box_w, g_dsc->box_h, src_stride_bytes, off_pixels);
+        // dump 前 32 bytes
+        char hex[128];
+        int off = 0;
+        int n = src_stride_bytes * g_dsc->box_h;
+        if (n > 32) n = 32;
+        for (int i = 0; i < n; i++) {
+            off += snprintf(hex + off, sizeof(hex) - off, "%02x ", packed[i]);
+        }
+        ESP_LOGW(TAG, "GLYPH_EMPTY data: %s", hex);
     }
 }
 
 // 计算字符串渲染后的总像素宽度 (用于居中).
-// 使用 LVGL 标准 API lv_text_encoded_next 解析 UTF-8.
+// 注意: LVGL adv_w 是 1/256 像素的 fixed-point (lv_font_fmt_txt 内部对 adv_w 做了 >>4 >>4 处理),
+// 详见 lv_font_get_glyph_dsc_fmt_txt 里 "adv_w = (adv_w + (1 << 3)) >> 4;" 的逆向理解:
+//   原始的 font->glyph_dsc[gid].adv_w 也是 fixed-point, 渲染时被右移 8 位 (256 -> px).
+//   dsc_out->adv_w 已经是像素了, 直接用.
 static int calc_text_width(const char* s) {
     if (s == nullptr || s[0] == '\0') return 0;
     int total_w = 0;
@@ -373,7 +517,7 @@ static int calc_text_width(const char* s) {
         uint32_t unicode = lv_text_encoded_next(s, &i);
         lv_font_glyph_dsc_t g_dsc;
         if (lv_font_get_glyph_dsc(s_font, &g_dsc, unicode, 0)) {
-            total_w += g_dsc.adv_w;
+            total_w += g_dsc.adv_w;  // dsc.adv_w 是像素 (lvgl 已 >>8)
         }
     }
     return total_w;
@@ -395,8 +539,18 @@ static int draw_text_centered(uint16_t* dst, int dst_w, int dst_h,
         uint32_t unicode = lv_text_encoded_next(s, &i);
         lv_font_glyph_dsc_t g_dsc;
         if (lv_font_get_glyph_dsc(s_font, &g_dsc, unicode, 0)) {
+            // adv_w 是像素, 直接用; ofs_x 是 fixed-point >>8 之后的像素.
             draw_glyph(dst, dst_w, dst_h, x + g_dsc.ofs_x, y_top, &g_dsc, color);
             x += g_dsc.adv_w;
+        } else {
+            // 缺字: 报告并用 '?' 占位
+            report_missing_glyph(unicode);
+            if (lv_font_get_glyph_dsc(s_font, &g_dsc, '?', 0)) {
+                draw_glyph(dst, dst_w, dst_h, x + g_dsc.ofs_x, y_top, &g_dsc, color);
+                x += g_dsc.adv_w;
+            } else {
+                x += g_dsc.adv_w > 0 ? g_dsc.adv_w : 14;
+            }
         }
     }
     return total_w;
@@ -654,6 +808,7 @@ static void loop_task_main(void* arg) {
 void play_splash(esp_lcd_panel_handle_t panel,
                  const uint8_t* bin_base, size_t bin_size,
                  const char* asset_name) {
+    init_font_diag();  // 第一次调用时打印字体诊断
     if (panel == nullptr) {
         ESP_LOGE(TAG, "Invalid panel");
         return;

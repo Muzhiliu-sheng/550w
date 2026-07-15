@@ -132,13 +132,6 @@ private:
         ESP_LOGI(TAG, "Turning display on");
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
-        // 播放一次性开机画面 (保留最后一帧, 此时屏幕已被 splash 占满)
-        // 然后交给 LVGL 接管: 它会创建 canvas 把 splash 动画作为底层图像显示 + 弹窗在上面叠加.
-        moss_splash::play_splash(panel_,
-                                 moss_splash::emote_assets_bin,
-                                 moss_splash::emote_assets_bin_size(),
-                                 "start.eaf");
-
         display_ = new MossSpiLcdDisplay(panel_io_, panel_,
                                          DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                          DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
