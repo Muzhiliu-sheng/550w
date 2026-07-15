@@ -394,7 +394,7 @@ static bool should_show_dialog(uint8_t priority) {
 // 计算弹窗位置和尺寸 (居中于屏幕)
 static void calc_dialog_box(int dst_w, int dst_h,
                            int* out_x, int* out_y, int* out_w, int* out_h) {
-    static constexpr int kDialogBoxMarginX = 4;
+    static constexpr int kDialogBoxMarginX = 16;
     static constexpr int kDialogBoxH = 36;
     int w = dst_w - 2 * kDialogBoxMarginX;
     int h = kDialogBoxH;
