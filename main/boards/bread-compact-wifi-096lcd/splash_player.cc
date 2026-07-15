@@ -419,8 +419,14 @@ static const uint8_t* get_packed_bitmap(const lv_font_glyph_dsc_t* g_dsc) {
     return &fdsc->glyph_bitmap[g->bitmap_index];
 }
 
-// 画单个 CJK/汉字 glyph (来自 font_puhui_basic_14_1). MSB-first:
-//   byte 内 bit 7 = col 0 (字最左列), bit 0 = col 7 (字最右列).
+// 画单个 CJK/汉字 glyph (来自 font_puhui_basic_14_1).
+// font_puhui 的 plain 1-bpp 数据 layout 是 **bit-packed contiguous** (逐 glyph
+// 连续 bit-stream, 行间无 byte 对齐):
+//   bit_offset = row * box_w + col
+//   byte_idx   = bit_offset / 8
+//   bit_in_byte = 7 - (bit_offset % 8)         (MSB-first within byte)
+// glyph 总 bit 数 = box_w * box_h, 总 byte 数 = ceil(box_w * box_h / 8) = stride==0 时的 storage size.
+//
 // y_baseline: glyph baseline 的 y 坐标. ofs_y 由 glyph_dsc 提供.
 static void draw_cjk_glyph(uint16_t* dst, int dst_w, int dst_h,
                            int x_left, int y_baseline,
@@ -430,19 +436,21 @@ static void draw_cjk_glyph(uint16_t* dst, int dst_w, int dst_h,
     const uint8_t* packed = get_packed_bitmap(g_dsc);
     if (packed == nullptr) return;
 
-    uint16_t src_stride_bytes = g_dsc->stride;
-    if (src_stride_bytes == 0) src_stride_bytes = (g_dsc->box_w + 7) / 8;
-
     uint16_t be = (uint16_t)((color >> 8) | (color << 8));
+    int y_top = y_baseline + g_dsc->ofs_y;
+    int x_off = x_left + g_dsc->ofs_x;
+    int total_bits = (int)g_dsc->box_w * (int)g_dsc->box_h;
+
     for (int row = 0; row < (int)g_dsc->box_h; row++) {
-        int dy = y_baseline + g_dsc->ofs_y + row;
+        int dy = y_top + row;
         if (dy < 0 || dy >= dst_h) continue;
-        const uint8_t* packed_row = packed + row * src_stride_bytes;
         for (int col = 0; col < (int)g_dsc->box_w; col++) {
-            int dx = x_left + g_dsc->ofs_x + col;
+            int dx = x_off + col;
             if (dx < 0 || dx >= dst_w) continue;
-            // MSB-first: bit (7 - (col mod 8))
-            uint8_t bit = (packed_row[col >> 3] >> (7 - (col & 7))) & 1;
+            int bit_offset = row * (int)g_dsc->box_w + col;
+            if (bit_offset >= total_bits) continue;
+            // bit-packed: byte = bit_offset / 8, bit = 7 - (bit_offset % 8)
+            uint8_t bit = (packed[bit_offset >> 3] >> (7 - (bit_offset & 7))) & 1;
             if (bit == 0) continue;
             dst[dy * dst_w + dx] = be;
         }
