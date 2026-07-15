@@ -27,6 +27,7 @@ public:
     void SetStatus(const char* status) override;
     void ShowNotification(const char* notification, int duration_ms = 3000) override;
     void ShowNotification(const std::string& notification, int duration_ms = 3000) override;
+    void ShowNotification(const char* title, const char* body, int duration_ms = 3000);
     void UpdateStatusBar(bool update_all = false) override;
 
     // 这些基类 (Display/LcdDisplay) 会调 LVGL, 我们没用 LVGL, 一律 override 成 no-op
@@ -36,6 +37,9 @@ public:
     void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
     void SetTheme(Theme* theme) override;
     void SetPowerSaveMode(bool on) override;
+
+    // 关闭当前弹窗 (用于 DismissAlert / 状态切换时清除弹窗)
+    void DismissDialog();
 
 private:
     esp_lcd_panel_handle_t panel_ = nullptr;

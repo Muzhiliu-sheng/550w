@@ -12,10 +12,20 @@ namespace moss_splash {
 struct DialogState {
     bool active;
     uint16_t color;   // RGB565
-    char title[40];   // 主文字 (centered)
+    uint8_t  priority; // 0=无弹窗, 1=状态级(聆听说), 2=通知级, 3=警告级, 4=错误级
+    char title[64];    // 主文字 (居中, 带下划线)
+    char body[64];     // 副内容 (可空, 空时只画一行)
 };
 
+// 优先级常量
+static constexpr uint8_t kPriorityNone    = 0;  // 不弹窗
+static constexpr uint8_t kPriorityState    = 1;  // 聆听/说话/待命/连接中 (不弹)
+static constexpr uint8_t kPriorityInfo     = 2;  // 普通通知
+static constexpr uint8_t kPriorityWarning = 3;  // 警告/升级
+static constexpr uint8_t kPriorityError   = 4;  // 错误/失败
+
 const int DIALOG_TITLE_MAX = sizeof(DialogState::title) - 1;
+const int DIALOG_BODY_MAX  = sizeof(DialogState::body)  - 1;
 
 // 在 MMAP bin (base, size) 中查找 EAF 动画并播放一次.
 // panel: ST7735 panel handle (已经初始化).
@@ -43,7 +53,7 @@ struct LoopConfig {
     uint16_t* out_buf = nullptr;
     int panel_w = 0;
     int panel_h = 0;
-    const DialogState* dialog_state_ptr = nullptr;  // 可选, nullptr = 不画 dialog
+    DialogState* dialog_state_ptr = nullptr;  // 非 const, 可被外部更新/dismiss
 };
 
 void start_loop_task(const LoopConfig& cfg,
@@ -53,8 +63,19 @@ void start_loop_task(const LoopConfig& cfg,
 // 请求停止 loop 任务 (仅置标志, 任务会在当前帧结束后退出).
 void stop_loop();
 
+// 关闭弹窗 (active=false). 用于 DismissAlert 等场景.
+// 仅在 priority 允许时关闭 (防止高优先级弹窗被静默状态误关).
+void dismiss_dialog(DialogState* state);
+
 // 跨 task 安全地更新 DialogState (临界区保护, splash task 与外部调用).
-// title 会被截断到 DIALOG_TITLE_MAX 字节.
+// title / body 会被截断到各自 MAX 长度.
+// 3 参数版本: body 为空 (默认单行弹窗).
 void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color);
+// 5 参数版本: title + body 两行弹窗.
+void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, const char* body);
+// 4 参数版本: 显式指定优先级 (优先级不够时拒绝写入).
+void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, uint8_t priority);
+// 6 参数版本: priority + body (优先级保护 + 两行弹窗).
+void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, uint8_t priority, const char* body);
 
 }  // namespace moss_splash

@@ -44,6 +44,7 @@ public:
     virtual void SetTheme(Theme* theme);
     virtual Theme* GetTheme() { return current_theme_; }
     virtual void UpdateStatusBar(bool update_all = false);
+    virtual void DismissDialog() {}  // 默认空实现，096LCD 子类覆盖
     virtual void SetPowerSaveMode(bool on);
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) {}
     virtual bool SnapshotToJpeg(std::string& jpeg_data, int quality = 80) { return false; }

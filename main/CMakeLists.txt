@@ -532,6 +532,14 @@ file(GLOB BOARD_SOURCES
 )
 list(APPEND SOURCES ${BOARD_SOURCES})
 
+# 显式追加字体数据文件 (file(GLOB *.c) 不会自动抓取新加的文件，需要在每次构建时检查)
+file(GLOB_RECURSE BOARD_FONT_C
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*_data.c
+)
+if(BOARD_FONT_C)
+    list(APPEND SOURCES ${BOARD_FONT_C})
+endif()
+
 # Select audio processor according to Kconfig
 if(CONFIG_USE_AUDIO_PROCESSOR)
     list(APPEND SOURCES "audio/processors/afe_audio_processor.cc")

@@ -16,109 +16,109 @@ namespace {
 // sticky: active=true 时, splash 每帧在屏幕底部画一次 title + underline.
 // active=false 时, splash 只画 EAF 背景, 不画 dialog.
 //
-// 颜色:
-static constexpr uint16_t kDialogColor = 0xFFE0;  // RGB565 amber (0xFFE0)
-static constexpr uint16_t kAlertColor  = 0xF800;  // red
-static constexpr uint16_t kWarnColor   = 0xFFE0;  // amber
-static constexpr uint16_t kSuccessColor= 0x07E0;  // green
+// 优先级系统:
+//   kPriorityState(1): 聆听说/待命/连接中 → 不弹窗
+//   kPriorityInfo(2):  普通通知 → 弹窗
+//   kPriorityWarning(3): 警告/升级
+//   kPriorityError(4):   错误/失败
+//
+// 更高优先级可以覆盖低优先级弹窗 (但静默状态不会覆盖)。
+
+// 科技终端风格配色 (RGB565)
+// 青色/蓝绿 - 默认弹窗 (科幻终端感)
+static constexpr uint16_t kDialogColor   = 0x07D0;  // cyan-ish (0x07D0)
+// 红色 - 错误/失败
+static constexpr uint16_t kAlertColor    = 0xF800;  // red
+// 琥珀色 - 警告/升级
+static constexpr uint16_t kWarnColor     = 0xFC00;  // orange-amber
+// 绿色 - 成功
+static constexpr uint16_t kSuccessColor  = 0x07E0;  // green
+// 白色 - 纯白高亮
+static constexpr uint16_t kWhiteColor    = 0xFFFF;
 
 moss_splash::DialogState s_dialog{};
 
-// 把 Lang::Strings 中的中文 / 任意 UTF-8 文本映射为 ASCII 短标签,
-// 让 5x7 bitmap font 能画. 未在表中 -> 截断到首个非 ASCII 段并做 best-effort.
-//
-// 80 px 宽屏, 5px char + 1px gap = 6 px/char, 最多 ~13 字符.
+// 去除 printf 格式占位符 (%d/%s 等), 避免屏幕上显示 "正在初始化...%d".
+// 所有字符 (ASCII + UTF-8 中文) 原样保留, font_puhui_basic_14_1 可直接渲染.
 const char* map_status_to_ascii(const char* s) {
     if (s == nullptr) return "";
-    if (strcmp(s, Lang::Strings::INITIALIZING) == 0)                       return "BOOTING";
-    if (strcmp(s, Lang::Strings::STANDBY) == 0)                            return "STANDBY";
-    if (strcmp(s, Lang::Strings::CONNECTING) == 0)                         return "CONNECTING";
-    if (strcmp(s, Lang::Strings::LISTENING) == 0)                          return "LISTENING";
-    if (strcmp(s, Lang::Strings::SPEAKING) == 0)                           return "SPEAKING";
-    if (strcmp(s, Lang::Strings::WIFI_CONFIG_MODE) == 0)                   return "WIFI SETUP";
-    if (strcmp(s, Lang::Strings::ENTERING_WIFI_CONFIG_MODE) == 0)         return "WIFI SETUP";
-    if (strcmp(s, Lang::Strings::SCANNING_WIFI) == 0)                      return "SCAN WIFI";
-    if (strcmp(s, Lang::Strings::CONNECTED_TO) == 0)                       return "CONNECTED";
-    if (strcmp(s, Lang::Strings::LOADING_PROTOCOL) == 0)                   return "LOGIN";
-    if (strcmp(s, Lang::Strings::LOADING_ASSETS) == 0)                     return "LOADING";
-    if (strcmp(s, Lang::Strings::PLEASE_WAIT) == 0)                        return "WAIT";
-    if (strcmp(s, Lang::Strings::CHECKING_NEW_VERSION) == 0)               return "CHECK UPD";
-    if (strcmp(s, Lang::Strings::NEW_VERSION) == 0)                        return "NEW VER";
-    if (strcmp(s, Lang::Strings::ACTIVATION) == 0)                         return "ACTIVATE";
-    if (strcmp(s, Lang::Strings::UPGRADING) == 0)                          return "UPGRADING";
-    if (strcmp(s, Lang::Strings::UPGRADE_FAILED) == 0)                     return "UPGR FAIL";
-    if (strcmp(s, Lang::Strings::OTA_UPGRADE) == 0)                        return "OTA";
-    if (strcmp(s, Lang::Strings::BATTERY_LOW) == 0)                        return "BAT LOW";
-    if (strcmp(s, Lang::Strings::BATTERY_CHARGING) == 0)                   return "CHARGING";
-    if (strcmp(s, Lang::Strings::BATTERY_FULL) == 0)                       return "BAT FULL";
-    if (strcmp(s, Lang::Strings::BATTERY_NEED_CHARGE) == 0)                return "CHARGE!";
-    if (strcmp(s, Lang::Strings::MUTED) == 0)                              return "MUTED";
-    if (strcmp(s, Lang::Strings::MAX_VOLUME) == 0)                         return "MAX VOL";
-    if (strcmp(s, Lang::Strings::RTC_MODE_OFF) == 0)                       return "AEC OFF";
-    if (strcmp(s, Lang::Strings::RTC_MODE_ON) == 0)                        return "AEC ON";
-    if (strcmp(s, Lang::Strings::ERROR) == 0)                              return "ERROR";
-    if (strcmp(s, Lang::Strings::WARNING) == 0)                            return "WARNING";
-    if (strcmp(s, Lang::Strings::INFO) == 0)                               return "INFO";
-    if (strcmp(s, Lang::Strings::PIN_ERROR) == 0)                          return "NO SIM";
-    if (strcmp(s, Lang::Strings::REG_ERROR) == 0)                          return "NO NET";
-    if (strcmp(s, Lang::Strings::SERVER_NOT_FOUND) == 0)                   return "NO SRV";
-    if (strcmp(s, Lang::Strings::SERVER_NOT_CONNECTED) == 0)               return "SRV ERR";
-    if (strcmp(s, Lang::Strings::SERVER_TIMEOUT) == 0)                     return "TIMEOUT";
-    if (strcmp(s, Lang::Strings::SERVER_ERROR) == 0)                       return "SRV ERR";
-    if (strcmp(s, Lang::Strings::DOWNLOAD_ASSETS_FAILED) == 0)             return "DL FAIL";
-    if (strcmp(s, Lang::Strings::CHECK_NEW_VERSION_FAILED) == 0)           return "UPD ERR";
-    if (strcmp(s, Lang::Strings::HELLO_MY_FRIEND) == 0)                    return "HELLO!";
-    if (strcmp(s, Lang::Strings::REGISTERING_NETWORK) == 0)                return "REG NET";
-    if (strcmp(s, Lang::Strings::DETECTING_MODULE) == 0)                   return "DETECT";
-    if (strcmp(s, Lang::Strings::SWITCH_TO_4G_NETWORK) == 0)               return "-> 4G";
-    if (strcmp(s, Lang::Strings::SWITCH_TO_WIFI_NETWORK) == 0)             return "-> WIFI";
-    if (strcmp(s, Lang::Strings::CONNECTION_SUCCESSFUL) == 0)              return "CONNECTED";
-
-    // 兜底: 提取字符串里所有 ASCII 字符拼起来, 防止误传任意 UTF-8 时不显示.
-    static char fallback[moss_splash::DIALOG_TITLE_MAX + 1];
+    static char cleaned[moss_splash::DIALOG_TITLE_MAX + 1];
     int n = 0;
     for (const unsigned char* p = (const unsigned char*)s; *p && n < moss_splash::DIALOG_TITLE_MAX; p++) {
-        if (*p >= 0x20 && *p < 0x7F) {
-            fallback[n++] = (char)*p;
-        } else if (*p >= 0x80) {
-            // 跳过 UTF-8 多字节序列
-            if ((*p & 0xE0) == 0xC0) p += 1;
-            else if ((*p & 0xF0) == 0xE0) p += 2;
-            else if ((*p & 0xF8) == 0xF0) p += 3;
+        // 跳过 %d, %s, %. 等格式说明符, 保留后面的内容.
+        if (*p == '%' && (p[1] == 'd' || p[1] == 's' || p[1] == '.')) {
+            // 跳过 %d 中的 %, 让循环在 d 处继续 (跳过 %d 两个字节)
+            if (p[1] == 'd') {
+                p++;  // 跳过 %
+                continue;  // 下轮在 'd', for 会 p++ 到下一字节
+            }
+            // %s 或 %. : 跳过 %, 下轮处理 s 或 .
+            p++;
+            continue;
         }
+        cleaned[n++] = (char)*p;
     }
-    fallback[n] = '\0';
-    if (n == 0) return "...";
-    return fallback;
+    cleaned[n] = '\0';
+    return cleaned;
 }
 
-void classify_color(const char* s, uint16_t& color) {
-    if (s == nullptr) return;
-    if (strcmp(s, Lang::Strings::ERROR) == 0
-        || strcmp(s, Lang::Strings::PIN_ERROR) == 0
-        || strcmp(s, Lang::Strings::REG_ERROR) == 0
-        || strcmp(s, Lang::Strings::UPGRADE_FAILED) == 0
-        || strcmp(s, Lang::Strings::DOWNLOAD_ASSETS_FAILED) == 0
-        || strcmp(s, Lang::Strings::SERVER_NOT_CONNECTED) == 0
-        || strcmp(s, Lang::Strings::SERVER_ERROR) == 0
-        || strcmp(s, Lang::Strings::SERVER_TIMEOUT) == 0
-        || strcmp(s, Lang::Strings::SERVER_NOT_FOUND) == 0
-        || strcmp(s, Lang::Strings::CHECK_NEW_VERSION_FAILED) == 0
-        || strcmp(s, Lang::Strings::MUTED) == 0
-        || strcmp(s, Lang::Strings::BATTERY_NEED_CHARGE) == 0) {
-        color = kAlertColor;
-    } else if (strcmp(s, Lang::Strings::WARNING) == 0
-        || strcmp(s, Lang::Strings::BATTERY_LOW) == 0
-        || strcmp(s, Lang::Strings::OTA_UPGRADE) == 0
-        || strcmp(s, Lang::Strings::MAX_VOLUME) == 0) {
-        color = kWarnColor;
-    } else if (strcmp(s, Lang::Strings::BATTERY_FULL) == 0
-        || strcmp(s, Lang::Strings::NEW_VERSION) == 0
-        || strcmp(s, Lang::Strings::HELLO_MY_FRIEND) == 0) {
-        color = kSuccessColor;
-    } else {
+// 状态文本 -> 颜色 + 优先级分类.
+// 后端传入的字符串可能是英文 key (例如 "ERROR", "WARNING") 或中文文本 (例如 "错误", "警告").
+void classify_color_priority(const char* s, uint16_t& color, uint8_t& priority) {
+    if (s == nullptr) {
         color = kDialogColor;
+        priority = moss_splash::kPriorityInfo;
+        return;
     }
+    // ERROR 类 (红色, 最高优先级)
+    if (strstr(s, "ERROR") || strstr(s, "error")
+        || strstr(s, "FAIL") || strstr(s, "fail")
+        || strstr(s, "NO SIM") || strstr(s, "NO NET")
+        || strstr(s, "TIMEOUT") || strstr(s, "timeout")
+        || strstr(s, "错误") || strstr(s, "失败")
+        || strstr(s, "MUTED") || strstr(s, "BATTERY_NEED_CHARGE")
+        || strstr(s, "电量不足") || strstr(s, "无法连接")
+        || strstr(s, "请充电")) {
+        color = kAlertColor;
+        priority = moss_splash::kPriorityError;
+    }
+    // WARNING 类 (amber, 中高优先级)
+    else if (strstr(s, "WARNING") || strstr(s, "warning")
+        || strstr(s, "OTA") || strstr(s, "ota")
+        || strstr(s, "BATTERY_LOW")
+        || strstr(s, "MAX VOL") || strstr(s, "升级")
+        || strstr(s, "警告")) {
+        color = kWarnColor;
+        priority = moss_splash::kPriorityWarning;
+    }
+    // SUCCESS 类 (绿色, 普通优先级)
+    else if (strstr(s, "SUCCESS") || strstr(s, "success")
+        || strstr(s, "HELLO") || strstr(s, "BATTERY_FULL")
+        || strstr(s, "NEW VER") || strstr(s, "已连接")
+        || strstr(s, "已满") || strstr(s, "你好")
+        || strstr(s, "成功")) {
+        color = kSuccessColor;
+        priority = moss_splash::kPriorityInfo;
+    }
+    // 默认 (amber)
+    else {
+        color = kDialogColor;
+        priority = moss_splash::kPriorityInfo;
+    }
+}
+
+// 判断状态字符串是否静默 (不需要弹窗).
+// 聆听说/待命/连接中等状态不弹窗，只更新内部状态.
+bool is_silent_status(const char* s) {
+    if (s == nullptr) return false;
+    // 注意: 后端传的实际上是 Lang::Strings::LISTENING 等常量字符串值,
+    // 不是英文 key 名. 所以这里比较实际文本内容.
+    // 聆听说/待命/连接中 → 不弹窗 (只在串口 log 显示)
+    if (strstr(s, "聆听") || strstr(s, "说话") || strstr(s, "待命")
+        || strstr(s, "连接中") || strstr(s, "已连接")) {
+        return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -190,10 +190,22 @@ void MossSpiLcdDisplay::StartSplashLoop() {
 void MossSpiLcdDisplay::SetStatus(const char* status) {
     if (status == nullptr) return;
     current_status_ = status;
-    const char* ascii_label = map_status_to_ascii(status);
-    uint16_t color = kDialogColor;
-    classify_color(status, color);
-    moss_splash::set_dialog_state(&s_dialog, true, ascii_label, color);
+
+    // 静默状态 (聆听说/待命/连接中) 不弹窗，只清空弹窗内容
+    if (is_silent_status(status)) {
+        uint16_t color;
+        uint8_t priority;
+        classify_color_priority(status, color, priority);
+        // 直接清空 title 让弹窗不显示，不需要 priority 保护
+        moss_splash::set_dialog_state(&s_dialog, false, "", kDialogColor, moss_splash::kPriorityNone);
+        return;
+    }
+
+    uint16_t color;
+    uint8_t priority;
+    classify_color_priority(status, color, priority);
+    const char* text = map_status_to_ascii(status);
+    moss_splash::set_dialog_state(&s_dialog, true, text, color, priority);
 }
 
 void MossSpiLcdDisplay::ShowNotification(const char* notification, int duration_ms) {
@@ -204,6 +216,16 @@ void MossSpiLcdDisplay::ShowNotification(const char* notification, int duration_
 void MossSpiLcdDisplay::ShowNotification(const std::string& notification, int duration_ms) {
     (void)duration_ms;
     SetStatus(notification.c_str());
+}
+
+void MossSpiLcdDisplay::ShowNotification(const char* title, const char* body, int duration_ms) {
+    (void)duration_ms;
+    if (title == nullptr) return;
+    uint16_t color;
+    uint8_t priority;
+    classify_color_priority(title, color, priority);
+    const char* text = map_status_to_ascii(title);
+    moss_splash::set_dialog_state(&s_dialog, true, text, color, priority, body);
 }
 
 void MossSpiLcdDisplay::UpdateStatusBar(bool update_all) {
@@ -230,4 +252,9 @@ void MossSpiLcdDisplay::SetTheme(Theme* theme) {
 
 void MossSpiLcdDisplay::SetPowerSaveMode(bool on) {
     (void)on;
+}
+
+void MossSpiLcdDisplay::DismissDialog() {
+    moss_splash::dismiss_dialog(&s_dialog);
+    ESP_LOGI(TAG, "Dialog dismissed");
 }

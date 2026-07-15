@@ -242,6 +242,10 @@ void Application::DismissAlert() {
         display->SetStatus(Lang::Strings::STANDBY);
         display->SetEmotion("neutral");
         display->SetChatMessage("system", "");
+    } else {
+        // 非 idle 状态也关闭弹窗 (避免弹窗永久显示)
+        auto display = Board::GetInstance().GetDisplay();
+        display->DismissDialog();
     }
 }
 
@@ -536,7 +540,9 @@ void Application::Start() {
     has_server_time_ = ota.HasServerTime();
     if (protocol_started) {
         std::string message = std::string(Lang::Strings::VERSION) + ota.GetCurrentVersion();
-        display->ShowNotification(message.c_str());
+        // 096LCD splash 直接画到 panel，不需要弹出"版本 X.Y.Z"通知
+        // 原代码: display->ShowNotification(message.c_str());
+        (void)message;  // 避免 unused warning
         display->SetChatMessage("system", "");
         // Play the success sound to indicate the device is ready
         audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
