@@ -174,9 +174,6 @@ void MossSpiLcdDisplay::StartSplashLoop() {
     // 第一条 status = BOOTING (ASCII, splash 立刻能画).
     moss_splash::set_dialog_state(&s_dialog, true, "BOOTING", kWarnColor);
 
-    // DEBUG: 测试中文字幕渲染
-    moss_splash::set_dialog_state(&s_dialog, true, "正在连接网络", kDialogColor, (uint8_t)moss_splash::kPriorityInfo, "Wi-Fi 配置中");
-
     moss_splash::LoopConfig cfg{};
     cfg.panel = panel_;
     cfg.out_buf = splash_out_buf_;
