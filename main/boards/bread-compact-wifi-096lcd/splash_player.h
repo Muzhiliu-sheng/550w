@@ -15,6 +15,7 @@ struct DialogState {
     uint8_t  priority; // 0=无弹窗, 1=状态级(聆听说), 2=通知级, 3=警告级, 4=错误级
     char title[64];    // 主文字 (居中, 带下划线)
     char body[64];     // 副内容 (可空, 空时只画一行)
+    int64_t show_until_tick; // 弹窗自动关闭时刻 (esp_timer tick), 0=无超时
 };
 
 // 优先级常量
@@ -26,6 +27,9 @@ static constexpr uint8_t kPriorityError   = 4;  // 错误/失败
 
 const int DIALOG_TITLE_MAX = sizeof(DialogState::title) - 1;
 const int DIALOG_BODY_MAX  = sizeof(DialogState::body)  - 1;
+
+// 弹窗默认自动关闭时长 (ms)
+static constexpr int DIALOG_DEFAULT_TIMEOUT_MS = 10000;
 
 // 在 MMAP bin (base, size) 中查找 EAF 动画并播放一次.
 // panel: ST7735 panel handle (已经初始化).
@@ -77,5 +81,7 @@ void set_dialog_state(DialogState* state, bool active, const char* title, uint16
 void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, uint8_t priority);
 // 6 参数版本: priority + body (优先级保护 + 两行弹窗).
 void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, uint8_t priority, const char* body);
+// 7 参数版本: 带超时 (ms, 0=无超时, 默认 DIALOG_DEFAULT_TIMEOUT_MS).
+void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, uint8_t priority, const char* body, int timeout_ms);
 
 }  // namespace moss_splash

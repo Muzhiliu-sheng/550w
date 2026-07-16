@@ -443,12 +443,14 @@ static void copy_dialog_snapshot(const DialogState* src, DialogState* dst) {
         dst->title[0] = '\0';
         dst->body[0]  = '\0';
         dst->color = 0xFFFF;
+        dst->show_until_tick = 0;
         return;
     }
     portENTER_CRITICAL(&s_dialog_spinlock);
     dst->active = src->active;
     dst->priority = src->priority;
     dst->color  = src->color;
+    dst->show_until_tick = src->show_until_tick;
     std::memcpy(dst->title, src->title, sizeof(dst->title));
     std::memcpy(dst->body,  src->body,  sizeof(dst->body));
     portEXIT_CRITICAL(&s_dialog_spinlock);
@@ -462,55 +464,21 @@ void set_dialog_state(DialogState* state, bool active, const char* title, uint16
 
 // 4 参数版本: 显式指定优先级
 void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, uint8_t priority) {
-    if (state == nullptr) return;
-    portENTER_CRITICAL(&s_dialog_spinlock);
-    if (state->active && priority < state->priority) {
-        portEXIT_CRITICAL(&s_dialog_spinlock);
-        return;
-    }
-    state->active = active;
-    state->color  = color;
-    state->priority = priority;
-    state->title[0] = '\0';
-    if (title != nullptr) {
-        size_t i = 0;
-        for (; i < sizeof(state->title) - 1 && title[i] != '\0'; i++) {
-            state->title[i] = title[i];
-        }
-        state->title[i] = '\0';
-    }
-    state->body[0] = '\0';
-    portEXIT_CRITICAL(&s_dialog_spinlock);
+    set_dialog_state(state, active, title, color, priority, nullptr, DIALOG_DEFAULT_TIMEOUT_MS);
 }
 
 // 5 参数版本: title + body 两行弹窗.
 void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, const char* body) {
-    if (state == nullptr) return;
-    portENTER_CRITICAL(&s_dialog_spinlock);
-    state->active = active;
-    state->color  = color;
-    state->priority = kPriorityInfo;
-    state->title[0] = '\0';
-    if (title != nullptr) {
-        size_t i = 0;
-        for (; i < sizeof(state->title) - 1 && title[i] != '\0'; i++) {
-            state->title[i] = title[i];
-        }
-        state->title[i] = '\0';
-    }
-    state->body[0] = '\0';
-    if (body != nullptr) {
-        size_t i = 0;
-        for (; i < sizeof(state->body) - 1 && body[i] != '\0'; i++) {
-            state->body[i] = body[i];
-        }
-        state->body[i] = '\0';
-    }
-    portEXIT_CRITICAL(&s_dialog_spinlock);
+    set_dialog_state(state, active, title, color, moss_splash::kPriorityInfo, body, DIALOG_DEFAULT_TIMEOUT_MS);
 }
 
-// 6 参数版本: priority + body (优先级保护 + 两行弹窗).
+// 6 参数版本: priority + body (优先级保护 + 两行弹窗, 默认 10s 超时).
 void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, uint8_t priority, const char* body) {
+    set_dialog_state(state, active, title, color, priority, body, DIALOG_DEFAULT_TIMEOUT_MS);
+}
+
+// 7 参数版本: priority + body + timeout (ms, 0=无超时, 默认 DIALOG_DEFAULT_TIMEOUT_MS).
+void set_dialog_state(DialogState* state, bool active, const char* title, uint16_t color, uint8_t priority, const char* body, int timeout_ms) {
     if (state == nullptr) return;
     portENTER_CRITICAL(&s_dialog_spinlock);
     if (state->active && priority < state->priority) {
@@ -520,6 +488,10 @@ void set_dialog_state(DialogState* state, bool active, const char* title, uint16
     state->active = active;
     state->color  = color;
     state->priority = priority;
+    state->show_until_tick = 0;
+    if (active && timeout_ms > 0) {
+        state->show_until_tick = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    }
     state->title[0] = '\0';
     if (title != nullptr) {
         size_t i = 0;
@@ -545,6 +517,8 @@ struct LoopCtx {
     const uint8_t* bin_base;
     size_t bin_size;
     const char* asset_name;
+    uint16_t* out_buf2;       // 双缓冲: 第二块 out_buf
+    uint16_t cur_buf_idx;     // 当前显示的 buffer 索引 (0 或 1)
 };
 
 static volatile bool s_loop_stop_requested = false;
@@ -620,12 +594,24 @@ static void loop_task_main(void* arg) {
     const int panel_h = cfg.panel_h;
     const int out_buf_size = panel_w * panel_h * sizeof(uint16_t);
 
+    // 双缓冲: out_buf2 作为第二块渲染缓冲区
+    uint16_t* out_buf2 = (uint16_t*)heap_caps_malloc(out_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out_buf2) out_buf2 = (uint16_t*)malloc(out_buf_size);
+    if (!out_buf2) {
+        ESP_LOGE(TAG, "Loop task: failed to alloc out_buf2, falling back to single buffer");
+        out_buf2 = nullptr;
+    } else {
+        std::memset(out_buf2, 0, out_buf_size);
+    }
+
     const int fps = 30;
     const int frame_delay_ms = 1000 / fps;
-    ESP_LOGI(TAG, "Loop task: %d frames at %d fps on %dx%d panel (dialog_state=%p) [NO-TEXT MODE]",
-             total_frames, fps, panel_w, panel_h, (void*)cfg.dialog_state_ptr);
+    ESP_LOGI(TAG, "Loop task: %d frames at %d fps on %dx%d panel (dialog_state=%p, double_buf=%s)",
+             total_frames, fps, panel_w, panel_h, (void*)cfg.dialog_state_ptr,
+             out_buf2 ? "yes" : "no");
 
     DialogState dialog_snap{};
+    int cur_idx = 0;  // 当前显示 buffer 索引 (0=cfg.out_buf, 1=out_buf2)
     while (!s_loop_stop_requested) {
         int64_t t_start = esp_timer_get_time();
         for (int i = 0; i < total_frames; i++) {
@@ -638,26 +624,39 @@ static void loop_task_main(void* arg) {
                 continue;
             }
 
-            // 1) 把 EAF 帧居中画到 out_buf (整屏).
-            build_centered(frame_buf, frame_w, frame_h, cfg.out_buf, panel_w, panel_h);
+            // 双缓冲渲染: 写入当前非显示 buffer
+            uint16_t* render_buf = (cur_idx == 0 && out_buf2) ? out_buf2 : cfg.out_buf;
 
-            // 2) 在 out_buf 上叠 dialog 框 (无文字, 只有框 + 角括号 + 状态点).
+            // 1) 把 EAF 帧居中画到 render_buf (整屏).
+            build_centered(frame_buf, frame_w, frame_h, render_buf, panel_w, panel_h);
+
+            // 2) 在 render_buf 上叠 dialog 框.
             if (cfg.dialog_state_ptr != nullptr) {
                 copy_dialog_snapshot(cfg.dialog_state_ptr, &dialog_snap);
                 if (dialog_snap.active && dialog_snap.title[0] != '\0'
                     && should_show_dialog(dialog_snap.priority)) {
-                    int bx, by, bw, bh;
-                    calc_dialog_box(panel_w, panel_h, &bx, &by, &bw, &bh);
-                    draw_dialog_box(cfg.out_buf, panel_w, panel_h,
-                                   bx, by, bw, bh,
-                                   dialog_snap.color,
-                                   dialog_snap.title,
-                                   dialog_snap.body[0] ? dialog_snap.body : nullptr);
+                    if (dialog_snap.show_until_tick > 0) {
+                        if (esp_timer_get_time() >= dialog_snap.show_until_tick) {
+                            dialog_snap.active = false;
+                        }
+                    }
+                    if (dialog_snap.active) {
+                        int bx, by, bw, bh;
+                        calc_dialog_box(panel_w, panel_h, &bx, &by, &bw, &bh);
+                        draw_dialog_box(render_buf, panel_w, panel_h,
+                                       bx, by, bw, bh,
+                                       dialog_snap.color,
+                                       dialog_snap.title,
+                                       dialog_snap.body[0] ? dialog_snap.body : nullptr);
+                    }
                 }
             }
 
-            // 3) 整屏 flush 到 panel.
-            esp_lcd_panel_draw_bitmap(cfg.panel, 0, 0, panel_w, panel_h, cfg.out_buf);
+            // 3) 渲染完成后切换 buffer 并一次性 flush (消除闪烁)
+            int display_idx = cur_idx;
+            cur_idx = (cur_idx == 0) ? 1 : 0;
+            uint16_t* display_buf = (display_idx == 0) ? cfg.out_buf : out_buf2;
+            esp_lcd_panel_draw_bitmap(cfg.panel, 0, 0, panel_w, panel_h, display_buf);
 
             (void)out_buf_size;
             int64_t t_now = esp_timer_get_time();
@@ -670,6 +669,7 @@ static void loop_task_main(void* arg) {
     }
 
     free(frame_buf);
+    if (out_buf2) free(out_buf2);
     eaf_free_header(&first_hdr);
     eaf_deinit(parser);
     s_loop_task = nullptr;
@@ -778,11 +778,18 @@ void start_loop_task(const LoopConfig& cfg,
         return;
     }
     s_loop_stop_requested = false;
-    LoopCtx* ctx = new LoopCtx{cfg, bin_base, bin_size, asset_name};
+
+    const int out_buf_size = (size_t)cfg.panel_w * cfg.panel_h * sizeof(uint16_t);
+    uint16_t* out_buf2 = (uint16_t*)heap_caps_malloc(out_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out_buf2) out_buf2 = (uint16_t*)malloc(out_buf_size);
+    if (out_buf2) std::memset(out_buf2, 0, out_buf_size);
+
+    LoopCtx* ctx = new LoopCtx{cfg, bin_base, bin_size, asset_name, out_buf2, 0};
     BaseType_t ok = xTaskCreate(loop_task_main, "splash_loop",
                                 4096, ctx, 5, &s_loop_task);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "Failed to create loop task");
+        if (out_buf2) free(out_buf2);
         delete ctx;
         s_loop_task = nullptr;
     }
@@ -799,6 +806,7 @@ void dismiss_dialog(DialogState* state) {
     state->title[0] = '\0';
     state->body[0] = '\0';
     state->priority = 0;
+    state->show_until_tick = 0;
     portEXIT_CRITICAL(&s_dialog_spinlock);
 }
 
