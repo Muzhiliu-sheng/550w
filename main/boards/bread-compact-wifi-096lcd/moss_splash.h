@@ -56,4 +56,8 @@ bool find_asset(const char* name, AssetInfo& out);
 // 在指定的 MMAP bin (base, size) 中按文件名查找 asset
 bool find_asset_in_bin(const uint8_t* base, size_t size, const char* name, AssetInfo& out);
 
+// 从 MMAP bin 的 index.json 中解析指定动画的 FPS
+// 返回 fps (1..120), 默认 20
+int get_animation_fps(const uint8_t* bin_base, size_t bin_size, const char* asset_name);
+
 }  // namespace moss_splash

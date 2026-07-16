@@ -604,7 +604,7 @@ static void loop_task_main(void* arg) {
         std::memset(out_buf2, 0, out_buf_size);
     }
 
-    const int fps = 30;
+    const int fps = get_animation_fps(bin_base, bin_size, asset_name);
     const int frame_delay_ms = 1000 / fps;
     ESP_LOGI(TAG, "Loop task: %d frames at %d fps on %dx%d panel (dialog_state=%p, double_buf=%s)",
              total_frames, fps, panel_w, panel_h, (void*)cfg.dialog_state_ptr,
