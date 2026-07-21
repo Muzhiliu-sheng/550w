@@ -157,7 +157,7 @@ MossSpiLcdDisplay::MossSpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
 }
 
 MossSpiLcdDisplay::~MossSpiLcdDisplay() {
-    moss_splash::stop_loop();
+    moss_splash::stop_code_scroll_loop();
     if (splash_out_buf_ != nullptr) {
         free(splash_out_buf_);
         splash_out_buf_ = nullptr;
@@ -174,6 +174,7 @@ void MossSpiLcdDisplay::StartSplashLoop() {
     // 第一条 status = BOOTING (ASCII, splash 立刻能画).
     moss_splash::set_dialog_state(&s_dialog, true, "BOOTING", kWarnColor);
 
+    // 启动代码无限滚动 (替代 EAF code_scroll.eaf)
     moss_splash::LoopConfig cfg{};
     cfg.panel = panel_;
     cfg.out_buf = splash_out_buf_;
@@ -181,10 +182,7 @@ void MossSpiLcdDisplay::StartSplashLoop() {
     cfg.panel_h = height_;
     cfg.dialog_state_ptr = &s_dialog;
 
-    moss_splash::start_loop_task(cfg,
-                                 moss_splash::emote_code_bin,
-                                 moss_splash::emote_code_bin_size(),
-                                 "code_scroll.eaf");
+    moss_splash::start_code_scroll_loop(cfg);
 }
 
 void MossSpiLcdDisplay::SetStatus(const char* status) {

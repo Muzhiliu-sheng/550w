@@ -25,19 +25,11 @@ namespace moss_splash {
 extern "C" {
     extern const uint8_t emote_assets_bin[];
     extern const uint32_t emote_assets_bin_length;
-
-    // 嵌入的 emote-code.bin (同上, 用于 code_scroll.eaf 启动画面)
-    extern const uint8_t emote_code_bin[];
-    extern const uint32_t emote_code_bin_length;
 }
 
 // 计算嵌入文件大小
 static inline size_t emote_assets_bin_size() {
     return (size_t)emote_assets_bin_length;
-}
-
-static inline size_t emote_code_bin_size() {
-    return (size_t)emote_code_bin_length;
 }
 
 // 解析后的 asset 信息

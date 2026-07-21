@@ -23,6 +23,432 @@ static const lv_font_t* s_font = &font_puhui_basic_14_1;
 
 namespace moss_splash {
 
+// ============ 代码无限滚动渲染器 (替代 emote-code EAF) ============
+
+// kAsciiCharW 必须定义在最前 (dialog section 也用到)
+static constexpr int kAsciiCharW = 6;
+
+// 前向声明 (被下面函数引用但定义在后)
+static uint32_t utf8_next(const char* s, int* io);
+static void draw_ascii_char(uint16_t* dst, int dst_w, int dst_h,
+                            int x_left, int y_top,
+                            unsigned char c, uint16_t color);
+static void draw_cjk_glyph(uint16_t* dst, int dst_w, int dst_h,
+                           int x_left, int y_baseline,
+                           const lv_font_glyph_dsc_t* g_dsc, uint16_t color);
+
+// dialog 渲染函数前向声明
+static bool should_show_dialog(uint8_t priority);
+static void calc_dialog_box(int dst_w, int dst_h, int* out_x, int* out_y, int* out_w, int* out_h);
+static void draw_dialog_box(uint16_t* dst, int dst_w, int dst_h,
+                            int box_x, int box_y, int box_w, int box_h,
+                            uint16_t color, const char* title, const char* body);
+static void copy_dialog_snapshot(const struct DialogState* src, struct DialogState* dst);
+
+// 配色 (RGB565)
+static constexpr uint16_t kCodeColor = 0xFFFF;  // 白色
+
+// 渲染器内部配置
+namespace code_scroll_cfg {
+    // 逐字打印速度: 每 TICK_INTERVAL_MS ms 打印 CHARS_PER_TICK 个字符
+    static constexpr uint32_t TICK_INTERVAL_MS   = 50;   // 50ms per tick = 20 ticks/sec max
+    static constexpr uint32_t CHARS_PER_TICK      = 1;    // 1 char per tick = 20 chars/sec
+    // 一帧渲染间隔 (FPS 控制, 不要太高以节省 CPU)
+    static constexpr uint32_t RENDER_INTERVAL_MS  = 50;   // render every 50ms = 20 FPS
+
+    // 行高 (像素)
+    static constexpr int ASCII_LINE_H  = 8;   // 7px char + 1px spacing
+    static constexpr int CJK_LINE_H    = 15;  // 14px char + 1px spacing
+    static constexpr int LINE_SPACING  = 1;   // 行间距
+
+    // 有效代码区宽度 (右侧留边距)
+    static constexpr int CODE_MARGIN_R = 2;
+
+    // 滚动阈值: 显示行数接近屏幕高度时向上滚
+    // 当新行 baseline 超过 (panel_h - 2*line_h) 时, scroll_offset++
+
+    // 自动换行宽度 (字符数)
+    static constexpr int WRAP_WIDTH    = 20;  // 20 chars per line
+}
+
+// 渲染一行代码 (纯色, 无语法高亮)
+// code_x: 代码区左边界 (像素)
+// y_baseline: 文字 baseline (像素)
+// char_count: 只渲染前 char_count 个字符
+static void draw_code_line(uint16_t* dst, int dst_w, int dst_h,
+                         int code_x, int y_baseline,
+                         const char* line, int char_count) {
+    if (line == nullptr || char_count <= 0) return;
+    int i = 0;
+    int x = code_x;
+    int drawn = 0;
+    while (line[i] != '\0' && drawn < char_count) {
+        uint32_t cp = utf8_next(line, &i);
+        if (cp == 0) break;
+        if (x >= dst_w) break;
+
+        if (cp < 128) {
+            draw_ascii_char(dst, dst_w, dst_h, x, y_baseline - 6, (unsigned char)cp, kCodeColor);
+            x += kAsciiCharW;
+        } else {
+            lv_font_glyph_dsc_t g_dsc;
+            if (lv_font_get_glyph_dsc(s_font, &g_dsc, cp, 0)) {
+                draw_cjk_glyph(dst, dst_w, dst_h, x, y_baseline, &g_dsc, kCodeColor);
+                int adv = (int)g_dsc.adv_w;
+                if (adv <= 0) adv = 14;
+                x += adv;
+            }
+        }
+        drawn++;
+    }
+}
+
+struct CodeLine {
+    char text[64];
+    int  text_len;
+    int  rendered;       // 已渲染字符数
+};
+
+class CodeScrollRenderer {
+public:
+    struct InitResult {
+        bool ok;
+        const char* error;
+    };
+
+    static InitResult validate_config(const LoopConfig& cfg) {
+        if (cfg.panel == nullptr || cfg.out_buf == nullptr) {
+            return {false, "panel or out_buf is null"};
+        }
+        if (cfg.panel_w <= 0 || cfg.panel_h <= 0) {
+            return {false, "invalid panel dimensions"};
+        }
+        return {true, nullptr};
+    }
+
+    static void start_loop_task(const LoopConfig& cfg) {
+        if (s_task != nullptr) {
+            ESP_LOGW(TAG, "CodeScrollRenderer task already running");
+            return;
+        }
+        s_stop_requested = false;
+
+        LoopCtx* ctx = new LoopCtx{};
+        ctx->cfg = cfg;
+        ctx->bin_base = nullptr;
+        ctx->bin_size = 0;
+        ctx->asset_name = nullptr;
+        ctx->out_buf2 = nullptr;
+        ctx->cur_buf_idx = 0;
+
+        BaseType_t ok = xTaskCreate(
+            loop_task, "code_scroll",
+            8192, ctx, 5, &s_task);
+        if (ok != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create code_scroll task");
+            delete ctx;
+            s_task = nullptr;
+        }
+    }
+
+    static void stop_loop() {
+        s_stop_requested = true;
+    }
+
+private:
+    // loop 任务上下文
+    struct LoopCtx {
+        LoopConfig cfg;
+        const uint8_t* bin_base;
+        size_t bin_size;
+        const char* asset_name;
+        uint16_t* out_buf2;
+        uint16_t cur_buf_idx;
+    };
+
+    static volatile bool s_stop_requested;
+    static TaskHandle_t s_task;
+
+    // 预设代码内容 (C 代码片段)
+    static constexpr const char* CODE_CONTENT =
+        "// MOSS Code Scroller\n"
+        "// Infinite Code Display\n"
+        "#include <esp_system.h>\n"
+        "#define MAX_BUFFER 1024\n"
+        "void init_display(void) {\n"
+        "    esp_lcd_panel_init();\n"
+        "    set_backlight(true);\n"
+        "    clear_screen(BLACK);\n"
+        "}\n"
+        "void render_frame(void) {\n"
+        "    uint32_t ts = get_tick();\n"
+        "    draw_pixels(buf, ts);\n"
+        "    flip_buffer();\n"
+        "    enter_light_sleep();\n"
+        "}\n"
+        "bool check_wake_reason(void) {\n"
+        "    auto evt = get_last_event();\n"
+        "    return evt == WAKE_GPIO;\n"
+        "}\n"
+        "int main_loop(void) {\n"
+        "    while (!shutdown) {\n"
+        "        if (can_sleep()) {\n"
+        "            deep_sleep(5000);\n"
+        "        }\n"
+        "        process_events();\n"
+        "        update_display();\n"
+        "        delay_ms(PERIOD_MS);\n"
+        "    }\n"
+        "    return STATE_OK;\n"
+        "}\n"
+        "// END OF SOURCE\n"
+        "// MOSS Code Scroller\n"
+        "// Infinite Code Display\n"
+        "#include <driver/spi.h>\n"
+        "static constexpr int FPS = 20;\n"
+        "void IRAM_ATTR isr_handler(void* arg) {\n"
+        "    BaseType_t woken = pdFALSE;\n"
+        "    xQueueSendFromISR(q, &data, &woken);\n"
+        "    if (woken) portYIELD_FROM_ISR();\n"
+        "}\n"
+        "void spi_transmit(const uint8_t* tx) {\n"
+        "    spi_transaction_t t = {};\n"
+        "    t.length = BITS_PER_WORD;\n"
+        "    t.tx_buffer = tx;\n"
+        "    spi_trans(SPI_HOST, &t, portMAX_DELAY);\n"
+        "}\n"
+        "void draw_bitmap(int x, int y, int w, int h, const uint16_t* pixels) {\n"
+        "    set_window(x, y, w, h);\n"
+        "    for (int row = 0; row < h; row++) {\n"
+        "        write_data(pixels + row * w, w * 2);\n"
+        "    }\n"
+        "}\n"
+        "bool audio_available(void) {\n"
+        "    return uxQueueMessagesWaiting(audio_q) > 0;\n"
+        "}\n"
+        "void play_tone(int freq_hz) {\n"
+        "    dac_output_voltage(DAC_CHANNEL_1, freq_hz & 0xFF);\n"
+        "}\n"
+        "// END OF SOURCE\n";
+
+    static constexpr int MAX_LINES = 48;
+    static constexpr int CODE_LINE_H = code_scroll_cfg::ASCII_LINE_H;
+
+    static void loop_task(void* arg) {
+        LoopCtx* ctx = static_cast<LoopCtx*>(arg);
+        LoopConfig cfg = ctx->cfg;
+        delete ctx;
+
+        const int pw = cfg.panel_w;
+        const int ph = cfg.panel_h;
+        const int buf_size = (size_t)pw * ph * sizeof(uint16_t);
+
+        // 分配双缓冲
+        uint16_t* buf0 = cfg.out_buf;
+        uint16_t* buf1 = (uint16_t*)heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!buf1) buf1 = (uint16_t*)malloc(buf_size);
+        uint16_t* disp_buf = buf0;
+        uint16_t* render_buf = buf1;
+        int cur_buf = 1;  // 下一帧渲染到 buf1, 显示 buf0
+
+        // 代码行解析
+        CodeLine lines[MAX_LINES];
+        int num_lines = 0;
+        parse_code(CODE_CONTENT, lines, &num_lines);
+
+        ESP_LOGI(TAG, "CodeScroll: %d lines parsed, panel=%dx%d",
+                 num_lines, pw, ph);
+
+        // 滚动状态
+        int scroll_offset = 0;      // 向上滚动的像素数
+        int cursor_char_idx = 0;    // 当前行内已渲染字符
+        int cursor_line_idx = 0;    // 当前行索引
+
+        // 字符定时器
+        int64_t last_char_tick_us = esp_timer_get_time();
+        int64_t last_render_tick_us = last_char_tick_us;
+
+        // dialog snapshot
+        DialogState dialog_snap{};
+
+        while (!s_stop_requested) {
+            int64_t now_us = esp_timer_get_time();
+
+            // === 1. 逐字推进 (受 CHARS_PER_TICK 和 TICK_INTERVAL_MS 控制) ===
+            int64_t elapsed_char_us = now_us - last_char_tick_us;
+            if (elapsed_char_us >= code_scroll_cfg::TICK_INTERVAL_MS * 1000) {
+                last_char_tick_us = now_us - (elapsed_char_us % (code_scroll_cfg::TICK_INTERVAL_MS * 1000));
+
+                int rendered_lines = cursor_line_idx + 1;
+                int chars_to_render = code_scroll_cfg::CHARS_PER_TICK;
+                for (int c = 0; c < chars_to_render; c++) {
+                    if (cursor_line_idx >= num_lines) {
+                        // 无缝衔接: 重置到开头
+                        cursor_line_idx = 0;
+                        cursor_char_idx = 0;
+                        scroll_offset = 0;
+                        rendered_lines = 1;
+                        continue;
+                    }
+
+                    CodeLine& line = lines[cursor_line_idx];
+                    if (cursor_char_idx < line.text_len) {
+                        cursor_char_idx++;
+                    } else {
+                        // 当前行完成, 无缝移到下一行
+                        cursor_line_idx++;
+                        cursor_char_idx = 0;
+                        rendered_lines = cursor_line_idx + 1;
+                    }
+                }
+
+                // === 2. 逐像素滚动: 当前打印位置超出屏幕底部时滚动 ===
+                int print_y = rendered_lines * CODE_LINE_H - scroll_offset - 1;
+                if (print_y >= ph) {
+                    scroll_offset++;
+                }
+
+                // === 3. 渲染帧 ===
+                int64_t elapsed_render_us = now_us - last_render_tick_us;
+                if (elapsed_render_us >= code_scroll_cfg::RENDER_INTERVAL_MS * 1000) {
+                    last_render_tick_us = now_us - (elapsed_render_us % (code_scroll_cfg::RENDER_INTERVAL_MS * 1000));
+
+                    // 切换 buffer
+                    int display_idx = cur_buf;
+                    cur_buf = (cur_buf == 0) ? 1 : 0;
+                    disp_buf = (display_idx == 0) ? buf0 : buf1;
+                    render_buf = (cur_buf == 0) ? buf0 : buf1;
+
+                    // 清屏
+                    std::memset(render_buf, 0, buf_size);
+
+                    // 渲染代码行 (只渲染落在屏幕内的行)
+                    int first_vis_line = scroll_offset / CODE_LINE_H;
+                    int y_offset_in_line = scroll_offset % CODE_LINE_H;
+                    int code_x = 0;
+
+                    for (int li = first_vis_line; li < num_lines; li++) {
+                        int row_in_screen = (li - first_vis_line) * CODE_LINE_H - y_offset_in_line;
+                        int baseline = row_in_screen + CODE_LINE_H - 1;
+
+                        // 跳过完全在屏幕外的行
+                        if (baseline < -CODE_LINE_H || baseline >= ph) continue;
+
+                        CodeLine& cl = lines[li];
+                        // 历史行: 显示全部; 当前行: 逐字显示; 未来行: 不显示
+                        int rendered_here = 0;
+                        if (li < cursor_line_idx) {
+                            // 已完成的行: 显示全部
+                            rendered_here = cl.text_len;
+                        } else if (li == cursor_line_idx) {
+                            // 当前行: 逐字显示
+                            rendered_here = cursor_char_idx;
+                        } else {
+                            // 未来行: 不显示
+                            continue;
+                        }
+
+                        if (rendered_here > 0) {
+                            draw_code_line(render_buf, pw, ph,
+                                          code_x, baseline,
+                                          cl.text, rendered_here);
+                        }
+                    }
+
+                    // === 4. 画对话框遮罩 (底部区域) ===
+                    if (cfg.dialog_state_ptr != nullptr) {
+                        copy_dialog_snapshot(cfg.dialog_state_ptr, &dialog_snap);
+                        if (dialog_snap.active && dialog_snap.title[0] != '\0'
+                            && should_show_dialog(dialog_snap.priority)) {
+                            if (dialog_snap.show_until_tick > 0) {
+                                if (now_us >= dialog_snap.show_until_tick) {
+                                    dialog_snap.active = false;
+                                }
+                            }
+                            if (dialog_snap.active) {
+                                int bx, by, bw, bh;
+                                calc_dialog_box(pw, ph, &bx, &by, &bw, &bh);
+                                draw_dialog_box(render_buf, pw, ph,
+                                               bx, by, bw, bh,
+                                               dialog_snap.color,
+                                               dialog_snap.title,
+                                               dialog_snap.body[0] ? dialog_snap.body : nullptr);
+                            }
+                        }
+                    }
+
+                    // === 5. 发送到 panel ===
+                    esp_lcd_panel_draw_bitmap(cfg.panel, 0, 0, pw, ph, disp_buf);
+                }
+
+                // === 6. 低功耗: 等待下一个 tick ===
+                vTaskDelay(pdMS_TO_TICKS(code_scroll_cfg::TICK_INTERVAL_MS));
+            } else {
+                // 还没到 tick, 短暂 delay
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        }
+
+        // cleanup
+        if (buf1) free(buf1);
+        s_task = nullptr;
+        vTaskDelete(nullptr);
+    }
+
+    // 解析代码文本为行数组
+    static void parse_code(const char* src, CodeLine* out_lines, int* out_count) {
+        int count = 0;
+        const char* p = src;
+        const char* line_start = p;
+
+        while (*p && count < MAX_LINES) {
+            if (*p == '\n') {
+                int len = p - line_start;
+                if (len > (int)sizeof(out_lines[count].text) - 1) {
+                    len = sizeof(out_lines[count].text) - 1;
+                }
+                std::memcpy(out_lines[count].text, line_start, (size_t)len);
+                out_lines[count].text[len] = '\0';
+                out_lines[count].text_len = len;
+                out_lines[count].rendered = 0;
+                count++;
+                line_start = p + 1;
+            }
+            p++;
+        }
+        // 最后一行 (无换行符结尾)
+        if (*line_start && count < MAX_LINES) {
+            int len = 0;
+            while (line_start[len]) len++;
+            if (len > 0) {
+                std::memcpy(out_lines[count].text, line_start, (size_t)len);
+                out_lines[count].text[len] = '\0';
+                out_lines[count].text_len = len;
+                out_lines[count].rendered = 0;
+                count++;
+            }
+        }
+        *out_count = count;
+    }
+};
+
+volatile bool CodeScrollRenderer::s_stop_requested = false;
+TaskHandle_t CodeScrollRenderer::s_task = nullptr;
+
+// 启动代码滚动 (导出为 API)
+void start_code_scroll_loop(const LoopConfig& cfg) {
+    auto result = CodeScrollRenderer::validate_config(cfg);
+    if (!result.ok) {
+        ESP_LOGE(TAG, "CodeScrollRenderer config error: %s", result.error);
+        return;
+    }
+    CodeScrollRenderer::start_loop_task(cfg);
+}
+
+void stop_code_scroll_loop() {
+    CodeScrollRenderer::stop_loop();
+}
+
 // ============ 科技终端弹窗渲染 (含 ASCII + CJK 文字) ============
 
 // 前向声明
@@ -240,8 +666,7 @@ static const uint8_t kAscii5x7[96][5] = {
     {0x00,0x00,0x00,0x00,0x00},
 };
 
-// 字符宽度 (含 1px 列间距).
-static constexpr int kAsciiCharW = 6;     // 5 列 + 1 列间距
+// kAsciiCharW 已在上方定义
 static constexpr int kAsciiCharH = 7;
 
 // UTF-8 解码: 输入字节索引 i, 返回 unicode codepoint 并推进 i.
@@ -511,171 +936,6 @@ void set_dialog_state(DialogState* state, bool active, const char* title, uint16
     portEXIT_CRITICAL(&s_dialog_spinlock);
 }
 
-// loop 任务的上下文. 由 start_loop_task 填充, 在 task 函数中读取.
-struct LoopCtx {
-    LoopConfig cfg;
-    const uint8_t* bin_base;
-    size_t bin_size;
-    const char* asset_name;
-    uint16_t* out_buf2;       // 双缓冲: 第二块 out_buf
-    uint16_t cur_buf_idx;     // 当前显示的 buffer 索引 (0 或 1)
-};
-
-static volatile bool s_loop_stop_requested = false;
-static TaskHandle_t   s_loop_task = nullptr;
-
-static void loop_task_main(void* arg) {
-    LoopCtx* ctx = static_cast<LoopCtx*>(arg);
-    LoopConfig cfg = ctx->cfg;
-    const uint8_t* bin_base = ctx->bin_base;
-    size_t bin_size = ctx->bin_size;
-    const char* asset_name = ctx->asset_name;
-    delete ctx;
-
-    if (cfg.panel == nullptr || cfg.out_buf == nullptr) {
-        ESP_LOGE(TAG, "Loop task: invalid cfg (panel or out_buf null)");
-        s_loop_task = nullptr;
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    AssetInfo asset;
-    if (!find_asset_in_bin(bin_base, bin_size, asset_name, asset)) {
-        ESP_LOGE(TAG, "Asset '%s' not found in MMAP bin (%zu bytes)",
-                 asset_name, bin_size);
-        s_loop_task = nullptr;
-        vTaskDelete(nullptr);
-        return;
-    }
-    ESP_LOGI(TAG, "Loop task: found asset '%s', size=%u bytes", asset_name, asset.size);
-
-    eaf_format_handle_t parser = nullptr;
-    esp_err_t ret = eaf_init(asset.data, asset.size, &parser);
-    if (ret != ESP_OK || parser == nullptr) {
-        ESP_LOGE(TAG, "Loop task: eaf_init failed: %s", esp_err_to_name(ret));
-        s_loop_task = nullptr;
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    int total_frames = eaf_get_total_frames(parser);
-    if (total_frames <= 0) {
-        ESP_LOGE(TAG, "Loop task: no frames");
-        eaf_deinit(parser);
-        s_loop_task = nullptr;
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    eaf_header_t first_hdr;
-    if (eaf_get_frame_info(parser, 0, &first_hdr) != EAF_FORMAT_VALID) {
-        ESP_LOGE(TAG, "Loop task: failed to read first frame header");
-        eaf_deinit(parser);
-        s_loop_task = nullptr;
-        vTaskDelete(nullptr);
-        return;
-    }
-    const int frame_w = first_hdr.width;
-    const int frame_h = first_hdr.height;
-    const int frame_buf_size = frame_w * frame_h * sizeof(uint16_t) + 1024;
-
-    uint16_t* frame_buf = (uint16_t*)heap_caps_malloc(frame_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!frame_buf) frame_buf = (uint16_t*)malloc(frame_buf_size);
-    if (!frame_buf) {
-        ESP_LOGE(TAG, "Loop task: failed to alloc frame_buf");
-        eaf_deinit(parser);
-        eaf_free_header(&first_hdr);
-        s_loop_task = nullptr;
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    const int panel_w = cfg.panel_w;
-    const int panel_h = cfg.panel_h;
-    const int out_buf_size = panel_w * panel_h * sizeof(uint16_t);
-
-    // 双缓冲: out_buf2 作为第二块渲染缓冲区
-    uint16_t* out_buf2 = (uint16_t*)heap_caps_malloc(out_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!out_buf2) out_buf2 = (uint16_t*)malloc(out_buf_size);
-    if (!out_buf2) {
-        ESP_LOGE(TAG, "Loop task: failed to alloc out_buf2, falling back to single buffer");
-        out_buf2 = nullptr;
-    } else {
-        std::memset(out_buf2, 0, out_buf_size);
-    }
-
-    const int fps = get_animation_fps(bin_base, bin_size, asset_name);
-    const int frame_delay_ms = 1000 / fps;
-    ESP_LOGI(TAG, "Loop task: %d frames at %d fps on %dx%d panel (dialog_state=%p, double_buf=%s)",
-             total_frames, fps, panel_w, panel_h, (void*)cfg.dialog_state_ptr,
-             out_buf2 ? "yes" : "no");
-
-    DialogState dialog_snap{};
-    int cur_idx = 0;  // 当前显示 buffer 索引 (0=cfg.out_buf, 1=out_buf2)
-    while (!s_loop_stop_requested) {
-        int64_t t_start = esp_timer_get_time();
-        for (int i = 0; i < total_frames; i++) {
-            if (s_loop_stop_requested) break;
-
-            std::memset(frame_buf, 0, frame_buf_size);
-            esp_err_t dr = eaf_frame_decode(parser, i, (uint8_t*)frame_buf, frame_buf_size, true);
-            if (dr != ESP_OK) {
-                ESP_LOGW(TAG, "Loop task: failed to decode frame %d", i);
-                continue;
-            }
-
-            // 双缓冲渲染: 写入当前非显示 buffer
-            uint16_t* render_buf = (cur_idx == 0 && out_buf2) ? out_buf2 : cfg.out_buf;
-
-            // 1) 把 EAF 帧居中画到 render_buf (整屏).
-            build_centered(frame_buf, frame_w, frame_h, render_buf, panel_w, panel_h);
-
-            // 2) 在 render_buf 上叠 dialog 框.
-            if (cfg.dialog_state_ptr != nullptr) {
-                copy_dialog_snapshot(cfg.dialog_state_ptr, &dialog_snap);
-                if (dialog_snap.active && dialog_snap.title[0] != '\0'
-                    && should_show_dialog(dialog_snap.priority)) {
-                    if (dialog_snap.show_until_tick > 0) {
-                        if (esp_timer_get_time() >= dialog_snap.show_until_tick) {
-                            dialog_snap.active = false;
-                        }
-                    }
-                    if (dialog_snap.active) {
-                        int bx, by, bw, bh;
-                        calc_dialog_box(panel_w, panel_h, &bx, &by, &bw, &bh);
-                        draw_dialog_box(render_buf, panel_w, panel_h,
-                                       bx, by, bw, bh,
-                                       dialog_snap.color,
-                                       dialog_snap.title,
-                                       dialog_snap.body[0] ? dialog_snap.body : nullptr);
-                    }
-                }
-            }
-
-            // 3) 渲染完成后切换 buffer 并一次性 flush (消除闪烁)
-            int display_idx = cur_idx;
-            cur_idx = (cur_idx == 0) ? 1 : 0;
-            uint16_t* display_buf = (display_idx == 0) ? cfg.out_buf : out_buf2;
-            esp_lcd_panel_draw_bitmap(cfg.panel, 0, 0, panel_w, panel_h, display_buf);
-
-            (void)out_buf_size;
-            int64_t t_now = esp_timer_get_time();
-            int64_t total_elapsed_ms = (t_now - t_start) / 1000;
-            int64_t expected_ms = (int64_t)(i + 1) * frame_delay_ms;
-            if (total_elapsed_ms < expected_ms) {
-                vTaskDelay(pdMS_TO_TICKS(expected_ms - total_elapsed_ms));
-            }
-        }
-    }
-
-    free(frame_buf);
-    if (out_buf2) free(out_buf2);
-    eaf_free_header(&first_hdr);
-    eaf_deinit(parser);
-    s_loop_task = nullptr;
-    vTaskDelete(nullptr);
-}
-
 void play_splash(esp_lcd_panel_handle_t panel,
                  const uint8_t* bin_base, size_t bin_size,
                  const char* asset_name) {
@@ -768,35 +1028,6 @@ void play_splash(esp_lcd_panel_handle_t panel,
     free(frame_buf);
     eaf_free_header(&first_hdr);
     eaf_deinit(parser);
-}
-
-void start_loop_task(const LoopConfig& cfg,
-                     const uint8_t* bin_base, size_t bin_size,
-                     const char* asset_name) {
-    if (s_loop_task != nullptr) {
-        ESP_LOGW(TAG, "Loop task already running, not starting a new one");
-        return;
-    }
-    s_loop_stop_requested = false;
-
-    const int out_buf_size = (size_t)cfg.panel_w * cfg.panel_h * sizeof(uint16_t);
-    uint16_t* out_buf2 = (uint16_t*)heap_caps_malloc(out_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!out_buf2) out_buf2 = (uint16_t*)malloc(out_buf_size);
-    if (out_buf2) std::memset(out_buf2, 0, out_buf_size);
-
-    LoopCtx* ctx = new LoopCtx{cfg, bin_base, bin_size, asset_name, out_buf2, 0};
-    BaseType_t ok = xTaskCreate(loop_task_main, "splash_loop",
-                                4096, ctx, 5, &s_loop_task);
-    if (ok != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create loop task");
-        if (out_buf2) free(out_buf2);
-        delete ctx;
-        s_loop_task = nullptr;
-    }
-}
-
-void stop_loop() {
-    s_loop_stop_requested = true;
 }
 
 void dismiss_dialog(DialogState* state) {
