@@ -51,7 +51,7 @@ static constexpr uint16_t kCodeColor = 0xFFFF;  // 白色
 // 渲染器内部配置
 namespace code_scroll_cfg {
     // 逐字打印速度: 每 TICK_INTERVAL_MS ms 打印 CHARS_PER_TICK 个字符
-    static constexpr uint32_t TICK_INTERVAL_MS   = 35;   // 35ms per tick
+    static constexpr uint32_t TICK_INTERVAL_MS   = 15;   // 35ms per tick
     static constexpr uint32_t CHARS_PER_TICK      = 1;    // 1 char per tick = 20 chars/sec
     // 一帧渲染间隔 (FPS 控制, 不要太高以节省 CPU)
     static constexpr uint32_t RENDER_INTERVAL_MS  = 50;   // render every 50ms = 20 FPS
