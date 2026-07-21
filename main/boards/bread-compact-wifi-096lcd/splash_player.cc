@@ -51,8 +51,8 @@ static constexpr uint16_t kCodeColor = 0xFFFF;  // 白色
 // 渲染器内部配置
 namespace code_scroll_cfg {
     // 逐字打印速度: 每 TICK_INTERVAL_MS ms 打印 CHARS_PER_TICK 个字符
-    static constexpr uint32_t TICK_INTERVAL_MS   = 50;   // 50ms per tick = 20 ticks/sec max
-    static constexpr uint32_t CHARS_PER_TICK      = 1;    // 1 char per tick = 20 chars/sec
+    static constexpr uint32_t TICK_INTERVAL_MS   = 25;   // 25ms per tick = 40 ticks/sec max
+    static constexpr uint32_t CHARS_PER_TICK      = 2;    // 2 chars per tick = 80 chars/sec
     // 一帧渲染间隔 (FPS 控制, 不要太高以节省 CPU)
     static constexpr uint32_t RENDER_INTERVAL_MS  = 50;   // render every 50ms = 20 FPS
 
@@ -260,9 +260,10 @@ private:
                  num_lines, pw, ph);
 
         // 滚动状态
-        int scroll_offset = 0;      // 向上滚动的像素数
-        int cursor_char_idx = 0;    // 当前行内已渲染字符
-        int cursor_line_idx = 0;    // 当前行索引
+        int scroll_offset = 0;       // 向上滚动的像素数 (无限增长)
+        int total_line_idx = 0;      // 无限增长的绝对行索引
+        int cursor_char_idx = 0;     // 当前行内已渲染字符
+        int last_completed_line = -1; // 最后一行完全打印完的行索引 (绝对)
 
         // 字符定时器
         int64_t last_char_tick_us = esp_timer_get_time();
@@ -279,31 +280,23 @@ private:
             if (elapsed_char_us >= code_scroll_cfg::TICK_INTERVAL_MS * 1000) {
                 last_char_tick_us = now_us - (elapsed_char_us % (code_scroll_cfg::TICK_INTERVAL_MS * 1000));
 
-                int rendered_lines = cursor_line_idx + 1;
                 int chars_to_render = code_scroll_cfg::CHARS_PER_TICK;
                 for (int c = 0; c < chars_to_render; c++) {
-                    if (cursor_line_idx >= num_lines) {
-                        // 无缝衔接: 重置到开头
-                        cursor_line_idx = 0;
-                        cursor_char_idx = 0;
-                        scroll_offset = 0;
-                        rendered_lines = 1;
-                        continue;
-                    }
+                    int line_in_buf = total_line_idx % num_lines;
+                    CodeLine& line = lines[line_in_buf];
 
-                    CodeLine& line = lines[cursor_line_idx];
                     if (cursor_char_idx < line.text_len) {
                         cursor_char_idx++;
                     } else {
-                        // 当前行完成, 无缝移到下一行
-                        cursor_line_idx++;
+                        // 当前行打印完成，记录并移到下一行
+                        last_completed_line = total_line_idx;
+                        total_line_idx++;
                         cursor_char_idx = 0;
-                        rendered_lines = cursor_line_idx + 1;
                     }
                 }
 
-                // === 2. 逐像素滚动: 当前打印位置超出屏幕底部时滚动 ===
-                int print_y = rendered_lines * CODE_LINE_H - scroll_offset - 1;
+                // === 2. 逐像素滚动: 打印位置超出屏幕底部时滚动 ===
+                int print_y = (last_completed_line + 1) * CODE_LINE_H - scroll_offset;
                 if (print_y >= ph) {
                     scroll_offset++;
                 }
@@ -322,30 +315,28 @@ private:
                     // 清屏
                     std::memset(render_buf, 0, buf_size);
 
-                    // 渲染代码行 (只渲染落在屏幕内的行)
+                    // 渲染代码行 (无限滚动，无缝衔接)
                     int first_vis_line = scroll_offset / CODE_LINE_H;
                     int y_offset_in_line = scroll_offset % CODE_LINE_H;
                     int code_x = 0;
 
-                    for (int li = first_vis_line; li < num_lines; li++) {
-                        int row_in_screen = (li - first_vis_line) * CODE_LINE_H - y_offset_in_line;
+                    // 显示范围: [first_vis_line, total_line_idx] 落在屏幕内的行
+                    for (int abs_li = first_vis_line; abs_li <= total_line_idx; abs_li++) {
+                        int row_in_screen = (abs_li - first_vis_line) * CODE_LINE_H - y_offset_in_line;
                         int baseline = row_in_screen + CODE_LINE_H - 1;
 
-                        // 跳过完全在屏幕外的行
                         if (baseline < -CODE_LINE_H || baseline >= ph) continue;
 
-                        CodeLine& cl = lines[li];
-                        // 历史行: 显示全部; 当前行: 逐字显示; 未来行: 不显示
+                        int line_in_buf = abs_li % num_lines;
+                        CodeLine& cl = lines[line_in_buf];
+
                         int rendered_here = 0;
-                        if (li < cursor_line_idx) {
+                        if (abs_li < total_line_idx) {
                             // 已完成的行: 显示全部
                             rendered_here = cl.text_len;
-                        } else if (li == cursor_line_idx) {
+                        } else {
                             // 当前行: 逐字显示
                             rendered_here = cursor_char_idx;
-                        } else {
-                            // 未来行: 不显示
-                            continue;
                         }
 
                         if (rendered_here > 0) {
