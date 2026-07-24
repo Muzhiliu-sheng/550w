@@ -224,6 +224,14 @@ std::string WifiBoard::GetDeviceStatusJson() {
             cJSON_AddStringToObject(screen, "theme", theme->name().c_str());
         }
     }
+    if (display != nullptr) {
+        cJSON_AddBoolToObject(screen, "screen_on", display->IsScreenOn());
+    }
+    {
+        Settings settings("display", false);
+        // 读到 0 表示禁用屏保, 仍要返回给调用方
+        cJSON_AddNumberToObject(screen, "sleep_timeout_sec", settings.GetInt("sleep_timeout_sec", 60));
+    }
     cJSON_AddItemToObject(root, "screen", screen);
 
     // Battery

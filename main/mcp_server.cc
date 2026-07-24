@@ -66,13 +66,83 @@ void McpServer::AddCommonTools() {
     auto backlight = board.GetBacklight();
     if (backlight) {
         AddTool("self.screen.set_brightness",
-            "Set the brightness of the screen.",
+            "Set the brightness of the screen. Range 0-100. Setting to 0 keeps the screen on but turns off the backlight; pass `screen_on`=false to fully turn off the LCD.\n"
+            "If the current brightness is unknown, call `self.get_device_status` first.",
             PropertyList({
-                Property("brightness", kPropertyTypeInteger, 0, 100)
+                Property("brightness", kPropertyTypeInteger, 0, 100),
+                Property("screen_on", kPropertyTypeBoolean, true)
             }),
             [backlight](const PropertyList& properties) -> ReturnValue {
                 uint8_t brightness = static_cast<uint8_t>(properties["brightness"].value<int>());
-                backlight->SetBrightness(brightness, true);
+                bool screen_on = properties["screen_on"].value<bool>();
+                if (screen_on) {
+                    backlight->SetBrightness(brightness, true);
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display != nullptr) {
+                        display->SetScreenOn(true);
+                    }
+                } else {
+                    backlight->SetBrightness(0);
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display != nullptr) {
+                        display->SetScreenOn(false);
+                    }
+                }
+                return true;
+            });
+
+        AddTool("self.screen.get_brightness",
+            "Get the current brightness of the screen (0-100).",
+            PropertyList(),
+            [backlight](const PropertyList& properties) -> ReturnValue {
+                return static_cast<int>(backlight->brightness());
+            });
+    }
+
+    // 屏幕开关: 不影响背光设置, 仅切 LCD 显示输出 / 屏保.
+    auto screen_ctl_display = board.GetDisplay();
+    if (screen_ctl_display) {
+        AddTool("self.screen.set_screen_on",
+            "Turn the screen on or off. The brightness value is preserved; turning the screen back on will restore the previous brightness.",
+            PropertyList({
+                Property("on", kPropertyTypeBoolean)
+            }),
+            [screen_ctl_display](const PropertyList& properties) -> ReturnValue {
+                bool on = properties["on"].value<bool>();
+                screen_ctl_display->SetScreenOn(on);
+                if (on) {
+                    auto backlight = Board::GetInstance().GetBacklight();
+                    if (backlight != nullptr) {
+                        backlight->RestoreBrightness();
+                    }
+                } else {
+                    auto backlight = Board::GetInstance().GetBacklight();
+                    if (backlight != nullptr) {
+                        backlight->SetBrightness(0);
+                    }
+                }
+                return true;
+            });
+
+        AddTool("self.screen.get_sleep_timeout",
+            "Get the idle screen-sleep timeout in seconds (0 = sleep disabled).",
+            PropertyList(),
+            [](const PropertyList& properties) -> ReturnValue {
+                Settings settings("display", false);
+                return settings.GetInt("sleep_timeout_sec", 60);
+            });
+
+        AddTool("self.screen.set_sleep_timeout",
+            "Set the idle screen-sleep timeout in seconds. After this many seconds of idle, the screen will turn off automatically. Wake-up word (or any interaction) will turn it back on. Set to 0 to disable.",
+            PropertyList({
+                Property("timeout_sec", kPropertyTypeInteger, 0, 3600)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                int timeout_sec = properties["timeout_sec"].value<int>();
+                Settings settings("display", true);
+                settings.SetInt("sleep_timeout_sec", timeout_sec);
+                // 让屏幕计时器按新设置立刻生效 (DoToolCall 自身会 Schedule 进 main loop).
+                Application::GetInstance().ResetScreenSleepTimerPublic();
                 return true;
             });
     }

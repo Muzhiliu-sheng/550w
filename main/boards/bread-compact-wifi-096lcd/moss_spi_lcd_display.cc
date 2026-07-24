@@ -252,6 +252,21 @@ void MossSpiLcdDisplay::SetPowerSaveMode(bool on) {
     (void)on;
 }
 
+void MossSpiLcdDisplay::SetScreenOn(bool on) {
+    if (screen_on_ == on) {
+        return;
+    }
+    screen_on_ = on;
+    if (panel_ != nullptr) {
+        // 把 panel 自身的输出关掉 (大部分 ST7735 controller 进入 standby, draw Ram 仍保留).
+        esp_err_t err = esp_lcd_panel_disp_on_off(panel_, on);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "disp_on_off(%d) failed: %s", on, esp_err_to_name(err));
+        }
+    }
+    ESP_LOGI(TAG, "Screen %s", on ? "ON" : "OFF");
+}
+
 void MossSpiLcdDisplay::DismissDialog() {
     moss_splash::dismiss_dialog(&s_dialog);
     ESP_LOGI(TAG, "Dialog dismissed");

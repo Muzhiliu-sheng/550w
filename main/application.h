@@ -24,6 +24,7 @@
 #define MAIN_EVENT_ERROR (1 << 4)
 #define MAIN_EVENT_CHECK_NEW_VERSION_DONE (1 << 5)
 #define MAIN_EVENT_CLOCK_TICK (1 << 6)
+#define MAIN_EVENT_SCREEN_SLEEP (1 << 7)
 
 
 enum AecMode {
@@ -64,6 +65,9 @@ public:
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
 
+    // 重新 arm 屏保定时器 (外部修改 sleep_timeout_sec 后调用, 让新设置立刻生效).
+    void ResetScreenSleepTimerPublic() { ResetScreenSleepTimer(); }
+
 private:
     Application();
     ~Application();
@@ -73,6 +77,7 @@ private:
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
+    esp_timer_handle_t screen_sleep_timer_ = nullptr;
     volatile DeviceState device_state_ = kDeviceStateUnknown;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
@@ -82,6 +87,7 @@ private:
     bool has_server_time_ = false;
     bool aborted_ = false;
     int clock_ticks_ = 0;
+    bool screen_asleep_ = false;
     TaskHandle_t check_new_version_task_handle_ = nullptr;
     TaskHandle_t main_event_loop_task_handle_ = nullptr;
 
@@ -90,6 +96,12 @@ private:
     void CheckAssetsVersion();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
+
+    // 屏幕屏保: 在 idle 状态一段时间后关闭屏幕, 唤醒时恢复.
+    // 必须在 main event loop 或 Schedule() 里调用 (非 timer 上下文).
+    void ResetScreenSleepTimer();
+    void EnterScreenSleep();
+    void ExitScreenSleep();
 };
 
 

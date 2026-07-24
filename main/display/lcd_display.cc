@@ -356,6 +356,15 @@ void LcdDisplay::Unlock() {
     lvgl_port_unlock();
 }
 
+void LcdDisplay::SetScreenOnImpl(bool on) {
+    if (panel_ != nullptr) {
+        esp_err_t err = esp_lcd_panel_disp_on_off(panel_, on);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "disp_on_off(%d) failed: %s", on, esp_err_to_name(err));
+        }
+    }
+}
+
 #if CONFIG_USE_WECHAT_MESSAGE_STYLE
 void LcdDisplay::SetupUI() {
     DisplayLockGuard lock(this);

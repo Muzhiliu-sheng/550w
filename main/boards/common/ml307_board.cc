@@ -3,6 +3,7 @@
 #include "application.h"
 #include "display.h"
 #include "assets/lang_config.h"
+#include "settings.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -157,6 +158,13 @@ std::string Ml307Board::GetDeviceStatusJson() {
         if (theme != nullptr) {
             cJSON_AddStringToObject(screen, "theme", theme->name().c_str());
         }
+    }
+    if (display != nullptr) {
+        cJSON_AddBoolToObject(screen, "screen_on", display->IsScreenOn());
+    }
+    {
+        Settings settings("display", false);
+        cJSON_AddNumberToObject(screen, "sleep_timeout_sec", settings.GetInt("sleep_timeout_sec", 60));
     }
     cJSON_AddItemToObject(root, "screen", screen);
 

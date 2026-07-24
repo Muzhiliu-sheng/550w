@@ -37,6 +37,8 @@ public:
     void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
     void SetTheme(Theme* theme) override;
     void SetPowerSaveMode(bool on) override;
+    void SetScreenOn(bool on) override;
+    bool IsScreenOn() const override { return screen_on_; }
 
     // 关闭当前弹窗 (用于 DismissAlert / 状态切换时清除弹窗)
     void DismissDialog();
@@ -45,6 +47,7 @@ private:
     esp_lcd_panel_handle_t panel_ = nullptr;
     uint16_t* splash_out_buf_ = nullptr;  // PSRAM 160x80x2 字节 (display 拥有)
     std::string current_status_;
+    bool screen_on_ = true;
 
     void StartSplashLoop();
 };

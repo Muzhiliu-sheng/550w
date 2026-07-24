@@ -23,11 +23,17 @@ public:
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
     virtual void UpdateStatusBar(bool update_all = false);
     virtual void SetPowerSaveMode(bool on);
+    virtual void SetScreenOn(bool on) override;
+    virtual bool IsScreenOn() const override { return screen_on_; }
     virtual bool SnapshotToJpeg(std::string& jpeg_data, int quality = 80) override;
 
 protected:
     esp_pm_lock_handle_t pm_lock_ = nullptr;
     lv_display_t *display_ = nullptr;
+    bool screen_on_ = true;
+
+    // 子类可覆盖: 真正关闭屏幕 (e.g. panel_disp_on_off). 默认 no-op.
+    virtual void SetScreenOnImpl(bool on) { (void)on; }
 
     lv_obj_t *network_label_ = nullptr;
     lv_obj_t *status_label_ = nullptr;

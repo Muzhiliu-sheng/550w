@@ -59,12 +59,29 @@ Application::Application() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    // 屏保定时器: 一次性触发, 到时通知主循环熄灭屏幕.
+    esp_timer_create_args_t screen_sleep_timer_args = {
+        .callback = [](void* arg) {
+            Application* app = (Application*)arg;
+            xEventGroupSetBits(app->event_group_, MAIN_EVENT_SCREEN_SLEEP);
+        },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "screen_sleep_timer",
+        .skip_unhandled_events = true
+    };
+    esp_timer_create(&screen_sleep_timer_args, &screen_sleep_timer_);
 }
 
 Application::~Application() {
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
+    }
+    if (screen_sleep_timer_ != nullptr) {
+        esp_timer_stop(screen_sleep_timer_);
+        esp_timer_delete(screen_sleep_timer_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -568,7 +585,8 @@ void Application::MainEventLoop() {
             MAIN_EVENT_WAKE_WORD_DETECTED |
             MAIN_EVENT_VAD_CHANGE |
             MAIN_EVENT_CLOCK_TICK |
-            MAIN_EVENT_ERROR, pdTRUE, pdFALSE, portMAX_DELAY);
+            MAIN_EVENT_ERROR |
+            MAIN_EVENT_SCREEN_SLEEP, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
             SetDeviceState(kDeviceStateIdle);
@@ -603,6 +621,10 @@ void Application::MainEventLoop() {
             }
         }
 
+        if (bits & MAIN_EVENT_SCREEN_SLEEP) {
+            EnterScreenSleep();
+        }
+
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
@@ -622,6 +644,9 @@ void Application::OnWakeWordDetected() {
     if (!protocol_) {
         return;
     }
+
+    // 唤醒词 = 用户活动, 立即唤屏.
+    ExitScreenSleep();
 
     if (device_state_ == kDeviceStateIdle) {
         audio_service_.EncodeWakeWord();
@@ -681,6 +706,12 @@ void Application::SetDeviceState(DeviceState state) {
     auto previous_state = device_state_;
     device_state_ = state;
     ESP_LOGI(TAG, "STATE: %s", STATE_STRINGS[device_state_]);
+
+    // 任何离开 idle 的状态变化都视作"活动", 唤醒屏幕, 重新计时.
+    if (previous_state == kDeviceStateIdle && state != kDeviceStateIdle) {
+        ExitScreenSleep();
+    }
+    ResetScreenSleepTimer();
 
     // Send the state change event
     DeviceStateEventManager::GetInstance().PostStateChangeEvent(previous_state, state);
@@ -878,4 +909,66 @@ void Application::SetAecMode(AecMode mode) {
 
 void Application::PlaySound(const std::string_view& sound) {
     audio_service_.PlaySound(sound);
+}
+
+// 进入/退出屏幕休眠. 必须在 main event loop (即已经 Schedule 进 main_tasks_) 内调用,
+// 不能直接在 esp_timer/IO 回调内触碰 backlight / esp_lcd_panel.
+void Application::EnterScreenSleep() {
+    if (screen_asleep_) {
+        return;
+    }
+    screen_asleep_ = true;
+    auto& board = Board::GetInstance();
+    auto display = board.GetDisplay();
+    if (display != nullptr) {
+        display->SetScreenOn(false);
+    }
+    auto backlight = board.GetBacklight();
+    if (backlight != nullptr) {
+        // 临时把背光调到 0 (不保存到 settings, 唤醒时 RestoreBrightness)
+        backlight->SetBrightness(0);
+    }
+    ESP_LOGI(TAG, "Screen sleep");
+}
+
+void Application::ExitScreenSleep() {
+    if (!screen_asleep_) {
+        return;
+    }
+    screen_asleep_ = false;
+    auto& board = Board::GetInstance();
+    auto display = board.GetDisplay();
+    if (display != nullptr) {
+        display->SetScreenOn(true);
+    }
+    auto backlight = board.GetBacklight();
+    if (backlight != nullptr) {
+        // 仅恢复背光 (从 settings 读 saved brightness); panel 在 SetScreenOn(true) 中恢复.
+        backlight->RestoreBrightness();
+    }
+    ESP_LOGI(TAG, "Screen wake");
+}
+
+// 重新 (re-)arm 屏保定时器. 只在 idle 状态下计时.
+// 默认 60s 后熄屏; 这个值可以通过 settings("display") -> "sleep_timeout_sec" 调整 (0 = 禁用).
+void Application::ResetScreenSleepTimer() {
+    if (screen_sleep_timer_ == nullptr) {
+        return;
+    }
+    esp_timer_stop(screen_sleep_timer_);
+
+    Settings settings("display", false);
+    int timeout_sec = settings.GetInt("sleep_timeout_sec", 60);
+    if (timeout_sec <= 0) {
+        // 0 或负值 = 禁用屏保.
+        return;
+    }
+
+    // 只有 idle 状态才计时, 其他状态 (说话/聆听/连接中) 不熄屏.
+    if (device_state_ != kDeviceStateIdle) {
+        return;
+    }
+
+    esp_timer_start_once(screen_sleep_timer_, (uint64_t)timeout_sec * 1000000);
+    ESP_LOGD(TAG, "Screen sleep timer armed: %d s", timeout_sec);
 }

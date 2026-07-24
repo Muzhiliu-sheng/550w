@@ -215,6 +215,15 @@ void LvglDisplay::SetPowerSaveMode(bool on) {
     }
 }
 
+void LvglDisplay::SetScreenOn(bool on) {
+    if (screen_on_ == on) {
+        return;
+    }
+    screen_on_ = on;
+    SetScreenOnImpl(on);
+    ESP_LOGI(TAG, "Screen %s", on ? "ON" : "OFF");
+}
+
 bool LvglDisplay::SnapshotToJpeg(std::string& jpeg_data, int quality) {
 #if CONFIG_LV_USE_SNAPSHOT
     DisplayLockGuard lock(this);
