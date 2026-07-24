@@ -629,7 +629,10 @@ void Application::OnWakeWordDetected() {
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             if (!protocol_->OpenAudioChannel()) {
-                audio_service_.EnableWakeWordDetection(true);
+                // Show error alert so user knows connection failed, instead of silent hang
+                SetDeviceState(kDeviceStateIdle);
+                last_error_message_ = Lang::Strings::SERVER_NOT_CONNECTED;
+                xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
                 return;
             }
         }
